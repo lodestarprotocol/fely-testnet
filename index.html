@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en" data-live-mode data-testnet-mode>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self' https://testnet-api.felynx.xyz https://coston2-api.flare.network https://sepolia-rollup.arbitrum.io; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="theme-color" content="#09090f">
+  <title>Fely · Live Testnet (Coston2 ↔ Arb Sepolia) | Felynx Pro</title>
+  <link rel="icon" type="image/svg+xml" href="./fely.svg">
+  <link rel="stylesheet" href="./demo.css">
+  <link rel="modulepreload" href="./fast-bridge-core.mjs">
+  <link rel="modulepreload" href="./live-config.mjs">
+  <script type="module" src="./demo.js"></script>
+  <link rel="preload" as="font" type="font/woff2" href="./fonts/inter-ui.woff2" crossorigin>
+  <link rel="preload" as="font" type="font/woff2" href="./fonts/archivo-amounts.woff2" crossorigin>
+</head>
+<body>
+  <!-- Reusable, local artwork. All references stay within this document. -->
+  <svg class="sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <!-- Original Felynx artwork from the Pro masthead. The first four glyphs form Fely. -->
+    <g id="fely-lettering">
+      <path d="M75 0V687H602V547H254V399H560V262H254V0Z" fill="#f3f2fe" transform="translate(16.00 146.00) scale(0.18500 -0.18500)"/>
+      <path d="M320 -12Q230 -12 167.0 17.5Q104 47 70.5 108.0Q37 169 37 264Q37 357 70.0 418.0Q103 479 165.0 509.0Q227 539 314 539Q400 539 459.5 510.0Q519 481 550.0 421.0Q581 361 581 266V231H203Q203 189 215.0 160.0Q227 131 252.0 116.0Q277 101 319 101Q344 101 363.0 107.0Q382 113 395.0 124.5Q408 136 415.0 152.0Q422 168 422 188H581Q581 140 563.5 102.5Q546 65 512.0 39.5Q478 14 429.5 1.0Q381 -12 320 -12ZM204 322H414Q414 348 407.5 367.5Q401 387 388.5 400.0Q376 413 358.5 419.5Q341 426 318 426Q282 426 258.0 414.0Q234 402 221.0 379.0Q208 356 204 322Z" fill="#f3f2fe" transform="translate(132.99 146.00) scale(0.18500 -0.18500)"/>
+      <path d="M62 0V724H226V0Z" fill="#f3f2fe" transform="translate(245.90 146.00) scale(0.18500 -0.18500)"/>
+      <path d="M146 -197Q110 -197 83.0 -191.5Q56 -186 45 -182V-78H114Q142 -78 162.0 -65.5Q182 -53 193.5 -35.5Q205 -18 210 0L2 527H177L255 296Q261 280 268.5 254.5Q276 229 283.5 202.5Q291 176 296 155H302Q306 169 311.0 187.5Q316 206 321.0 225.5Q326 245 331.5 263.0Q337 281 341 295L408 527H571L389 21Q372 -25 351.5 -65.0Q331 -105 303.0 -134.5Q275 -164 236.5 -180.5Q198 -197 146 -197Z" fill="#f3f2fe" transform="translate(297.58 146.00) scale(0.18500 -0.18500)"/>
+      <path d="M 192.0 88.0 C 193.4 96.6, 193.4 96.6, 202.0 98.0 C 193.4 99.4, 193.4 99.4, 192.0 108.0 C 190.6 99.4, 190.6 99.4, 182.0 98.0 C 190.6 96.6, 190.6 96.6, 192.0 88.0 Z" fill="#fd3381"/>
+    </g>
+    <symbol id="i-wallet" viewBox="0 0 24 24"><path d="M19 7V5a2 2 0 0 0-2.4-2L5 5.5a3 3 0 0 0-2 3V18a3 3 0 0 0 3 3h13a2 2 0 0 0 2-2v-2M4 7h15a2 2 0 0 1 2 2v2"/><path d="M22 11h-5a3 3 0 1 0 0 6h5z"/><path d="M17 14h.2"/></symbol>
+    <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2.5 7.3M3 5.5V11h5.5M12 7v5l3.5 2"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></symbol>
+    <symbol id="i-upRight" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="i-flip" viewBox="0 0 24 24"><path d="M7.5 19V4.5m-4 4 4-4 4 4M16.5 5v14.5m-4-4 4 4 4-4"/></symbol>
+    <path id="route-top" pathLength="100" d="M2 2.5H16C26 2.5 30 8 43 8"/>
+    <path id="route-center" pathLength="100" d="M2 8H43"/>
+    <path id="route-bottom" pathLength="100" d="M2 13.5H16C26 13.5 30 8 43 8"/>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+    <symbol id="i-cross" viewBox="0 0 24 24"><path d="M5 7h15l-4-4M19 17H4l4 4"/></symbol>
+    <symbol id="i-xrp" viewBox="0 0 24 24"><path stroke-width="2.5" d="m2.5 4.5 6.4 5a5 5 0 0 0 6.2 0l6.4-5m0 15-6.4-5a5 5 0 0 0-6.2 0l-6.4 5"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14m7-7H5"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M14 2 3 14h8l-1 8 11-13h-8l1-7Z"/></symbol>
+    <symbol id="i-details" viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h8"/><circle cx="18" cy="17" r="3"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2c-2 2-5 3-8 3.5v6c0 5 3.5 8.4 8 10.5 4.5-2.1 8-5.5 8-10.5v-6C17 5 14 4 12 2Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20.5 10a8.5 8.5 0 0 0-15-3L3 10m0-6v6h6m-5.5 4a8.5 8.5 0 0 0 15 3l2.5-3m0 6v-6h-6"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-3-13-4 16"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path stroke-width="2.3" d="m5 12 4.5 4.5L19 7"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M5 16H4a1 1 0 0 1-1-1V5a2 2 0 0 1 2-2h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="7" r="4"/><path d="M4 21v-2a6 6 0 0 1 6-5h4a6 6 0 0 1 6 5v2"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2.5"/></symbol>
+    <symbol id="i-fees" viewBox="0 0 24 24"><path d="M5 3h14v18l-3.5-2-3.5 2-3.5-2L5 21zM9 8h6m-6 4h6"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.3"/></symbol>
+    <symbol id="i-disconnect" viewBox="0 0 24 24"><path d="M12 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h7m4-13 5 5-5 5M9 12h12"/></symbol>
+    <g id="flare-mark">
+      <path d="M16.8772 8.07569L6.22385 8.06738C3.31904 8.06738 0.904317 10.3584 0.828188 13.303C0.825809 13.3813 0.891232 13.4466 0.969741 13.4466L11.6231 13.4537C14.5279 13.4549 16.9426 11.1639 17.0187 8.22043C17.0211 8.14213 16.9557 8.07687 16.8772 8.07687V8.07569Z"/>
+      <path d="M22.2776 0.00830489L6.22384 0C3.31904 0 0.904317 2.29097 0.828188 5.23566C0.825809 5.31396 0.891232 5.37922 0.969741 5.37922L17.0235 5.38634C19.9283 5.38752 22.343 3.09655 22.4191 0.153048C22.4215 0.0747443 22.3561 0.00949133 22.2776 0.00949133V0.00830489Z"/>
+      <path d="M3.52833 21.485C5.01962 21.485 6.22854 20.2792 6.22854 18.7918C6.22854 17.3044 5.01962 16.0986 3.52833 16.0986C2.03705 16.0986 0.828125 17.3044 0.828125 18.7918C0.828125 20.2792 2.03705 21.485 3.52833 21.485Z"/>
+    </g>
+    <symbol id="flare" viewBox="0 0 32 32">
+      <circle cx="16" cy="16" r="16" fill="#e62058"/>
+      <use href="#flare-mark" transform="translate(8 8.3) scale(.714)" fill="#fff"/>
+    </symbol>
+    <symbol id="base" viewBox="0 0 32 32">
+      <circle cx="16" cy="16" r="16" fill="#174bff"/>
+      <path fill="#fff" d="M5.5 15a10.6 10.6 0 1 1 0 2H16v-2Z"/>
+    </symbol>
+    <symbol id="arbitrum" viewBox="0 0 32 32">
+      <path fill="#213147" stroke="#adc0ce" stroke-width="2" stroke-linejoin="round" d="m16 1.8 12.4 7.1v14.2L16 30.2 3.6 23.1V8.9Z"/>
+      <path fill="#28a0f0" d="m16 18.4 1.9-3.2 5.8 9.7-2.9 1.7Zm3-5 1.9-3.3 6.5 11v1.2l-2.1 1.3Z"/>
+      <path fill="#fff" d="m5 20.9 7.2-12.1h4L7.6 23.4 5 21.9Zm4.1 3.3L18.2 9h3.7l-10 16.9Z"/>
+    </symbol>
+    <symbol id="ethereum" viewBox="0 0 32 32">
+      <circle fill="#627eea" cx="16" cy="16" r="16"/>
+      <path fill="#fff" d="M16 4v15L7.8 15zm0 16.7V28L7.8 16.8Z"/>
+      <path fill="#c3d1fa" d="M16 4v15l8.2-4Zm0 16.7V28l8.2-11.2Z"/>
+      <path fill="#384a9a" opacity=".36" d="m16 19-8.2-4 8.2-3.7 8.2 3.7Z"/>
+    </symbol>
+    <symbol id="USDC" viewBox="0 0 32 32">
+      <circle fill="#2775ca" cx="16" cy="16" r="16"/>
+      <path fill="none" stroke="#fff" stroke-width="1.85" stroke-linecap="round" d="M12 5.9a10.8 10.8 0 0 0 0 20.2m8-20.2a10.8 10.8 0 0 1 0 20.2M16 8v2m0 12v2m3.7-11.4c-.8-3.4-7.1-3.3-7.1.3 0 4.1 7.2 1.4 7.2 5.9 0 3.8-6.9 4.1-7.8.1"/>
+    </symbol>
+    <symbol id="USDT" viewBox="0 0 32 32">
+      <circle fill="#21a486" cx="16" cy="16" r="16"/>
+      <path fill="#fff" d="M7.3 7.8h17.4v4.3H18v13.1h-4V12.1H7.3Z"/>
+      <ellipse cx="16" cy="16.5" rx="11.2" ry="2.2" stroke="#fff" fill="none" stroke-width="1.2"/>
+    </symbol>
+    <!-- Felynx-listed USD₮0 and FXRP have their own marks, distinct from USDT and XRP. -->
+    <symbol id="USDT0" viewBox="0 0 64 64">
+      <circle cx="32" cy="32" r="32" fill="#00b988"/>
+      <circle cx="32" cy="32" r="25" fill="#fff"/>
+      <path fill="#00b988" d="M19 19h26v6H35v5h-6v-5H19Zm4.5 11.5H29v11h-5.5Zm11.5 0h5.5v11H35Zm-6 11h6V47h-6Z"/>
+    </symbol>
+    <g id="xrp-stroke" fill="#fff">
+      <path id="xr-top" d="M12 15.5h5.6l9.9 9.5a6.5 6.5 0 0 0 9 0l9.9-9.5H52L39.3 27.8a10.6 10.6 0 0 1-14.6 0Z"/>
+      <use href="#xr-top" transform="rotate(180 32 32)"/>
+    </g>
+    <symbol id="XRP" viewBox="0 0 64 64">
+      <circle cx="32" cy="32" r="31" stroke="#444454" stroke-width="2" fill="#09090f"/>
+      <use href="#xrp-stroke"/>
+    </symbol>
+    <symbol id="FXRP" viewBox="0 0 64 64">
+      <circle cx="32" cy="32" r="32" fill="#d4395b"/>
+      <use href="#xrp-stroke"/>
+    </symbol>
+    <symbol id="FLR" viewBox="0 0 32 32"><use href="#flare"/></symbol>
+  </svg>
+
+  <header class="masthead">
+    <div class="brand">
+      <svg class="lynx" viewBox="0 0 64 64" aria-hidden="true"><g shape-rendering="crispEdges"><rect x="1" y="1" width="62" height="62" rx="11" fill="#17152d" stroke="#9c74fa" stroke-width="2"/><path d="M10 29 10 7 15 7 25 20 32 24 39 20 49 7 54 7 54 29 57 34 57 45 51 52 42 56 22 56 13 52 7 45 7 34Z" fill="#9c74fa"/><path d="M13 31 13 11 15 11 25 24 32 27 39 24 49 11 51 11 51 31 54 36 54 44 49 49 41 53 23 53 15 49 10 44 10 36Z" fill="#211b39"/><path d="M16 14 23 25 16 25Z M48 14 48 25 41 25Z" fill="#ff713e"/><path d="M17 34H28V41H19V39H17Z M36 34H47V39H45V41H36Z" fill="#27ecbe"/><rect x="25" y="35" width="2" height="2" fill="#f3f2fe"/><rect x="37" y="35" width="2" height="2" fill="#f3f2fe"/><path d="M27 44H37V48H35V51H29V48H27Z" fill="#f3f2fe"/><rect x="30" y="43" width="4" height="3" fill="#fd3381"/><rect x="30" y="48" width="4" height="2" fill="#17152d"/></g></svg>
+      <svg class="wordmark" viewBox="0 0 700 180" aria-label="Felynx" role="img">
+        <use href="#fely-lettering"/>
+        <path d="M62 0V527H197L209 452H216Q236 479 262.0 499.0Q288 519 321.0 529.0Q354 539 391 539Q448 539 487.5 518.0Q527 497 548.0 455.0Q569 413 569 348V0H405V325Q405 347 399.5 362.5Q394 378 384.0 389.0Q374 400 359.0 405.0Q344 410 325 410Q296 410 274.0 396.5Q252 383 239.0 360.5Q226 338 226 308V0Z" fill="#f3f2fe" transform="translate(402.17 146.00) scale(0.18500 -0.18500)"/>
+        <path d="M7 0 203 276 24 527H218L311 377H316L410 527H593L412 275L604 0H412L304 173H299L190 0Z" fill="#f3f2fe" transform="translate(516.94 146.00) scale(0.18500 -0.18500)"/>
+        <path d="M651 53 674 53 662.5 72Z" fill="#fd3381"/>
+      </svg>
+      <span class="pro">Pro</span>
+    </div>
+    <div class="wallet-bar">
+      <span class="mode" id="modeBadge">Testnet</span>
+      <button class="secondary" id="connectBtn" type="button" disabled><span id="walletCaption">Connect wallet</span></button>
+    </div>
+  </header>
+
+  <div class="backdrop" aria-hidden="true">
+    <svg id="contours" viewBox="0 0 1440 840" preserveAspectRatio="none"></svg>
+  </div>
+  <main>
+    <article class="card" aria-labelledby="title">
+      <header class="card-header">
+        <h1 id="title">
+          <svg class="fely-type" viewBox="24 6 388 186" role="img" aria-label="Fely"><use href="#fely-lettering"/></svg><span>Cross-chain intents</span>
+        </h1>
+        <button type="button" id="activityBtn" class="plain" aria-haspopup="dialog" disabled><svg class="icon" aria-hidden="true"><use href="#i-history"/></svg><span>Activity</span><span class="count" id="activeCount" hidden>1</span></button>
+      </header>
+      <div id="compose">
+        <nav class="modes" aria-label="Transfer type" inert data-pending>
+          <button type="button" id="evmTab" aria-pressed="true" aria-controls="evmView" title="Arb Sepolia selected · Coston2 ↔ Arbitrum Sepolia testnet">
+            <span class="networks" id="evmNetworks" aria-hidden="true" data-network="arbitrum"><svg><use href="#arbitrum"/></svg></span>
+            EVM <svg class="icon" aria-hidden="true"><use href="#i-cross"/></svg> Flare
+          </button>
+          <button type="button" id="xrplTab" aria-pressed="false" aria-controls="xrplView"><svg class="icon" aria-hidden="true"><use href="#i-xrp"/></svg> XRPL <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg> Flare <span class="tag">Preview</span></button>
+        </nav>
+        <section id="evmView" aria-label="Transfer between EVM and Flare">
+          <div class="legs">
+            <section class="leg pay">
+              <div class="row">
+                <label for="amountInput">You pay</label>
+                <span id="amountHint" hidden></span>
+                <span id="balanceWrap" class="inline" hidden><svg class="icon" aria-hidden="true"><use href="#i-wallet"/></svg> <span id="balance"></span></span>
+              </div>
+              <div class="amount-row">
+                <div class="number">
+                  <input id="amountInput" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" maxlength="80" value="500.00" placeholder="0.00" aria-describedby="amountHint amountError">
+                  <span class="fiat" id="payUsd">—</span>
+                </div>
+                <button type="button" class="asset" id="originPicker" aria-haspopup="dialog" inert data-pending>
+                  <span class="coin" aria-hidden="true"><svg><use href="#USDC"/></svg><svg class="network"><use href="#arbitrum"/></svg></span>
+                  <span class="ticker">tUSDC<small>Arb Sepolia</small></span>
+                  <svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>
+                </button>
+              </div>
+              <div id="amountError" class="field-error" role="alert" hidden></div>
+              <div class="presets" inert data-pending>
+                <button type="button" data-preset="25">$25</button>
+                <button type="button" data-preset="100">$100</button>
+                <button type="button" data-preset="500">$500</button>
+                <button type="button" data-preset="1000">$1,000</button>
+                <button type="button" id="maxBtn" disabled>Max</button>
+              </div>
+            </section>
+            <div class="hinge" inert data-pending>
+              <button type="button" id="flipBtn" aria-label="Reverse transfer direction" title="Reverse transfer direction"><svg class="icon" aria-hidden="true"><use href="#i-flip"/></svg></button>
+            </div>
+            <section class="leg receive">
+              <div class="row">
+                <span id="receiveLabel">You receive</span>
+                <button class="link" id="recipientBtn" type="button" aria-expanded="false" aria-controls="recipientBox" inert data-pending><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span>Recipient</span></button>
+              </div>
+              <div class="amount-row">
+                <div class="number">
+                  <output id="destAmountOut" class="empty" aria-labelledby="receiveLabel" for="amountInput">—</output>
+                  <span class="fiat" id="receiveUsd">—</span>
+                </div>
+                <button type="button" class="asset" id="destPicker" aria-haspopup="dialog" inert data-pending>
+                  <span class="coin" aria-hidden="true"><svg><use href="#USDT0"/></svg><svg class="network"><use href="#flare"/></svg></span>
+                  <span class="ticker">tUSDT0<small>Coston2</small></span>
+                  <svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>
+                </button>
+              </div>
+              <button class="row minimum" id="precisionBtn" type="button" aria-expanded="false" aria-controls="exactValues" disabled>
+                <span>Minimum received</span>
+                <span class="inline"><strong id="minRecvLabel">—</strong><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></span>
+              </button>
+              <div class="detail-list" id="exactValues" hidden>
+                <div class="row full"><span>Exact quote</span><span id="exactQuote"></span></div>
+                <div class="row full"><span>Guaranteed minimum</span><span id="exactMinimum"></span></div>
+              </div>
+            </section>
+          </div>
+          <div class="recipient" id="recipientBox" hidden>
+            <div class="row">
+              <label for="recipientInput">Recipient address</label>
+              <button type="button" class="link" id="clearRecipientBtn">Use my wallet</button>
+            </div>
+            <input class="text-input address" id="recipientInput" placeholder="0x…" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="recipientError">
+            <div class="field-error" id="recipientError" role="alert" hidden></div>
+          </div>
+
+          <section class="quote" aria-label="Quote details">
+            <div class="row speed">
+              <span class="inline fast">
+                <!-- A small-scale version of the three paths in Felynx's route artwork. -->
+                <svg class="intent-mark" viewBox="0 0 50 16" aria-hidden="true">
+                  <g fill="none" stroke-width="1.3" stroke-linecap="round">
+                    <use href="#route-top" stroke="#27ecbe"/>
+                    <use href="#route-center" stroke="#fd3381"/>
+                    <use href="#route-bottom" stroke="#9c74fa"/>
+                    <g class="route-light" stroke-width="2">
+                      <use href="#route-top" stroke="#b2ffed"/>
+                      <use href="#route-center" stroke="#ffb5cf"/>
+                      <use href="#route-bottom" stroke="#dbcaff"/>
+                    </g>
+                  </g>
+                  <circle cx="2" cy="2.5" r="1.6" fill="#27ecbe"/>
+                  <circle cx="2" cy="8" r="1.6" fill="#fd3381"/>
+                  <circle cx="2" cy="13.5" r="1.6" fill="#9c74fa"/>
+                  <path class="route-star" fill="#fec33f" d="M43 2C43.84 7.16 43.84 7.16 49 8C43.84 8.84 43.84 8.84 43 14C42.16 8.84 42.16 8.84 37 8C42.16 7.16 42.16 7.16 43 2Z"/>
+                </svg>
+                Fely Intents <strong id="cmpFastTime">~5s fill</strong>
+              </span>
+              <span id="baseline" title="Typical LayerZero USD₮0 OFT / multi-hop benchmark. Actual times vary by route.">vs ~9m LayerZero OFT</span>
+            </div>
+            <details id="quoteBox">
+              <summary class="row">
+                <span class="inline"><svg class="icon" aria-hidden="true"><use href="#i-fees"/></svg> Bridge cost</span>
+                <span class="inline"><strong id="feeTotalVal">—</strong><svg class="icon chevron" aria-hidden="true"><use href="#i-down"/></svg></span>
+              </summary>
+              <div class="detail-list">
+                <div class="row"><span>Solver spread</span><span id="feeSpreadVal">—</span></div>
+                <div class="row"><span>Protocol fee · ≤ 0.30%</span><span id="feeProtoVal">—</span></div>
+                <div class="row"><span>Fixed fill &amp; settlement</span><span id="feeFixedVal">—</span></div>
+                <div class="row"><span>Network gas</span><span id="gasLabel">—</span></div>
+                <p id="comparisonNote"></p>
+              </div>
+            </details>
+          </section>
+          <div class="notice" id="guardAlert" role="alert" hidden></div>
+          <button type="button" id="primaryCta" class="cta" disabled>Connect wallet</button>
+          <footer class="assurance">
+            <span class="inline"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg> Exact approvals only</span>
+            <button type="button" class="plain" id="refreshQuoteBtn" title="Refresh quote" aria-label="Refresh quote" aria-describedby="ttlLabel" disabled>
+              <span id="quoteLabel">Quote</span>
+              <progress id="ttlProgress" max="20000" value="0" aria-label="Quote freshness"></progress>
+              <span id="ttlLabel"></span><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>
+            </button>
+          </footer>
+        </section>
+        <section id="xrplView" aria-label="XRP Ledger preview" hidden>
+          <div class="path-preview">
+            <div><svg aria-hidden="true"><use href="#XRP"/></svg><strong>XRP</strong><span>XRP Ledger</span></div>
+            <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>
+            <div><svg aria-hidden="true"><use href="#FXRP"/></svg><strong>FXRP</strong><span>Flare</span></div>
+          </div>
+          <h2>From XRP to Flare</h2>
+          <p>Preview the proposed route. XRP Ledger transfers and signing are unavailable here.</p>
+          <ol class="steps">
+            <li><span class="step-icon">1</span><div><strong>Send XRP</strong><small>From your XRP Ledger wallet</small></div></li>
+            <li><span class="step-icon">2</span><div><strong>Receive FXRP on Flare</strong><small>Simulated solver delivery target of ~5s</small></div></li>
+            <li><span class="step-icon">3</span><div><strong>Verify payment</strong><small>Flare Data Connector verifies the payment separately. Finalization can take several minutes.</small></div></li>
+          </ol>
+          <button class="secondary wide" id="backToEvm" type="button"><svg class="icon" aria-hidden="true"><use href="#i-back"/></svg> Return to EVM</button>
+        </section>
+      </div>
+      <section class="stage" id="review" aria-labelledby="reviewTitle" hidden>
+        <div class="row stage-top">
+          <button type="button" id="editBtn" class="plain"><svg class="icon" aria-hidden="true"><use href="#i-back"/></svg> Edit</button>
+          <h2 id="reviewTitle" tabindex="-1">Review transfer</h2>
+          <span id="reviewTtl" title="Time remaining on this quote"></span>
+        </div>
+        <div class="hero" id="reviewHero"></div>
+        <div class="detail-list" id="reviewDetails"></div>
+        <div class="approval" id="approvalInfo"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span></span></div>
+        <p class="notice" id="reviewAlert" role="alert" hidden></p>
+        <button class="cta" id="confirmBtn" type="button">Confirm transfer</button>
+      </section>
+      <section class="stage" id="tracker" aria-labelledby="trackerTitle" hidden>
+        <div class="row stage-top">
+          <h2 id="trackerTitle" tabindex="-1">Transfer in progress</h2>
+          <span class="inline"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><span id="elapsed"></span></span>
+        </div>
+        <div class="hero" id="trackerHero"></div>
+        <ol class="steps" id="phaseGrid" aria-label="Transfer progress"></ol>
+        <div id="trackerDetails" class="detail-list"></div>
+        <p class="notice" id="trackerSub" role="status" hidden></p>
+        <section id="txRecovery" class="refund" hidden>
+          <label for="recoveryHash">Transaction hash</label>
+          <p>Paste the hash from your wallet to verify this transfer. Checking it sends no transaction.</p>
+          <input type="text" class="text-input address" id="recoveryHash" placeholder="0x…" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="recoveryError">
+          <div class="field-error" id="recoveryError" role="alert" hidden></div>
+          <button class="secondary wide" type="button" id="recoverBtn">Check transaction</button>
+        </section>
+        <div class="refund" id="refundRow" hidden>
+          <div class="row">
+            <h3 id="refundTitle">Trustless refund</h3>
+            <strong id="refundCountdown"></strong>
+          </div>
+          <p id="refundStatusLabel"></p>
+          <button class="cta" id="refundBtn" type="button" disabled>Refund</button>
+        </div>
+        <button type="button" class="secondary wide" id="finishBtn">Back to Fely</button>
+      </section>
+    </article>
+  </main>
+
+  <footer class="credit">
+    Proudly built on
+    <svg role="img" aria-label="Flare" viewBox="0 0 69 22">
+      <use href="#flare-mark" fill="#e62058"/>
+      <path d="M36.5839 2.70117H33.6934V18.802H36.5839V2.70117Z"/>
+      <path d="M69.0006 13.3235C69.0006 10.329 66.8881 7.82324 63.9083 7.82324C60.7061 7.82324 58.6602 10.4405 58.6602 13.435C58.6602 16.8056 61.0844 19.0242 64.308 19.0242C65.9757 19.0242 67.6874 18.3373 68.733 17.0951L67.0879 15.4543C66.5764 16.0083 65.5974 16.6965 64.3746 16.6965C62.8401 16.6965 61.6173 15.6536 61.4615 14.1457H68.9328C68.9769 13.9013 68.9995 13.613 68.9995 13.3247L69.0006 13.3235ZM61.5959 12.0374C61.7291 11.061 62.7081 10.1522 63.9083 10.1522C65.1085 10.1522 65.9543 11.0835 66.0435 12.0374H61.5959Z"/>
+      <path d="M46.7045 9.06396L46.4999 8.89786C45.628 8.18838 44.5372 7.81348 43.3453 7.81348C40.3763 7.81348 38.0508 10.2824 38.0508 13.4347C38.0508 14.843 38.5409 16.1848 39.4318 17.2135C40.4144 18.3524 41.9357 19.0322 43.5035 19.0322C44.6419 19.0322 45.6482 18.668 46.4964 17.949L46.7022 17.7746V18.8056H49.2977V8.04008H46.7022V9.06396H46.7045ZM43.6998 16.7531C41.9667 16.7531 40.5559 15.276 40.5559 13.4596C40.5559 11.6432 41.9667 10.1661 43.6998 10.1661C45.4329 10.1661 46.8437 11.6432 46.8437 13.4596C46.8437 15.276 45.4329 16.7531 43.6998 16.7531Z"/>
+      <path d="M56.8415 7.81466C55.6496 7.81466 54.5588 8.18957 53.6868 8.89905L53.4822 9.06515V8.04127H50.8867V18.8068H53.4787V13.1963C53.4787 12.3302 53.832 11.4902 54.4874 10.9219C55.031 10.4509 55.7281 10.1673 56.487 10.1673C56.9901 10.1673 57.4648 10.2919 57.887 10.5126L58.7447 8.17652C58.1559 7.9428 57.5147 7.81348 56.8403 7.81348L56.8415 7.81466Z"/>
+      <path d="M26.0736 18.8009H28.7857V10.2765H31.8666V8.02582H28.7857V7.55956C28.7857 6.50009 28.9534 6.07417 29.2223 5.73248L29.2247 5.72892C29.6065 5.27689 30.1977 5.04791 30.984 5.04791C31.2242 5.04791 31.5299 5.08232 31.7726 5.13452L32.1842 2.8566C31.681 2.73559 31.1921 2.68457 30.5736 2.68457C29.2496 2.68457 28.0589 3.13185 27.2191 3.94455C26.4257 4.71216 26.0724 5.79298 26.0724 7.44685V8.02701H24.0859V10.2776H26.0724V18.8021L26.0736 18.8009Z"/>
+    </svg>
+  </footer>
+
+  <dialog id="picker" aria-labelledby="pickerTitle">
+    <header class="row"><h2 id="pickerTitle">Choose asset</h2><button class="icon-btn" aria-label="Close" type="button" data-close><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header>
+    <div id="searchBox" class="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input type="search" class="text-input" id="searchInput" placeholder="Search asset or network" aria-label="Search asset or network" aria-controls="assetList" enterkeyhint="search" spellcheck="false" autocomplete="off"></div>
+    <div class="filters" id="filters" role="group" aria-label="Network"></div>
+    <span class="sr" id="resultCount" role="status"></span>
+    <div class="choices" id="assetList"></div>
+    <p id="pickerHint"></p>
+  </dialog>
+  <dialog id="activity" aria-labelledby="activityTitle">
+    <header class="row"><h2 id="activityTitle">Activity</h2><button class="icon-btn" aria-label="Close" type="button" data-close><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header>
+    <div id="emptyActivity" hidden>
+      <svg viewBox="0 0 252 42" aria-hidden="true">
+        <g fill="none" stroke-linecap="round" stroke-width="2.2">
+          <path d="M5 5H90C149 5 167 21 234 21" stroke="#27ecbe"/>
+          <path d="M5 21H234" stroke="#fd3381"/>
+          <path d="M5 37H90C149 37 167 21 234 21" stroke="#9c74fa"/>
+        </g>
+        <circle cx="5" cy="5" r="3.6" fill="#27ecbe"/>
+        <circle cx="5" cy="21" r="3.6" fill="#fd3381"/>
+        <circle cx="5" cy="37" r="3.6" fill="#9c74fa"/>
+        <path fill="#fec33f" d="M237 7C239 19 239 19 251 21C239 23 239 23 237 35C235 23 235 23 223 21C235 19 235 19 237 7Z"/>
+      </svg>
+      <h3>Track your transfers</h3>
+    </div>
+    <p id="activityHint"></p>
+    <div id="historyList" class="choices"></div>
+    <button type="button" class="secondary wide" id="tryRefund" hidden>Try a refund preview</button>
+  </dialog>
+  <dialog id="walletDialog" aria-labelledby="walletTitle">
+    <header class="row"><h2 id="walletTitle">Wallet</h2><button class="icon-btn" aria-label="Close" type="button" data-close><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header>
+    <p class="address" id="walletAddress"></p>
+    <div class="detail-list" id="walletDetails"></div>
+    <button type="button" class="secondary wide" id="disconnectBtn"><svg class="icon" aria-hidden="true"><use href="#i-disconnect"/></svg> Disconnect</button>
+  </dialog>
+  <p id="announce" class="sr" aria-live="polite"></p>
+</body>
+</html>
