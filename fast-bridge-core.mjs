@@ -3011,3 +3011,91 @@ export function deserializePersistedOrders(raw, { account, chains = CHAINS, brid
   }
   return { activeOrder, history };
 }
+
+function orderProgressRank(o) {
+  if (!o || typeof o !== 'object') return 0;
+  let score = 0;
+  if (o.terminal) score += 1000;
+  if (o.delivered) score += 400;
+  if (o.opened || o.orderId) score += 100;
+  if (o.approved) score += 20;
+  if (o.refundHash || o.settleHash || o.destHash) score += 50;
+  return score;
+}
+
+function pickRicherOrder(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  const ra = orderProgressRank(a);
+  const rb = orderProgressRank(b);
+  if (rb !== ra) return rb > ra ? b : a;
+  const ta = Number(a.ended || a.started || 0);
+  const tb = Number(b.ended || b.started || 0);
+  return tb >= ta ? b : a;
+}
+
+/**
+ * [W-1 / Multi-Tab] Merge persisted order payloads from two browser tabs without losing
+ * either tab's open orders or history entries.
+ */
+export function mergePersistedOrders(existingPayload, incomingPayload) {
+  const ex = existingPayload && typeof existingPayload === 'object' ? existingPayload : null;
+  const inc = incomingPayload && typeof incomingPayload === 'object' ? incomingPayload : { v: 1, activeOrder: null, history: [] };
+  if (!ex) return { v: 1, activeOrder: inc.activeOrder || null, history: Array.isArray(inc.history) ? inc.history.slice(0, 25) : [] };
+
+  const byId = new Map();
+  const anonHistory = [];
+  const addHist = (item) => {
+    if (!item || typeof item !== 'object') return;
+    const key = typeof item.orderId === 'string' && isBytes32(item.orderId) ? item.orderId.toLowerCase() : null;
+    if (!key) {
+      anonHistory.push(item);
+      return;
+    }
+    byId.set(key, pickRicherOrder(byId.get(key), item));
+  };
+
+  for (const h of Array.isArray(ex.history) ? ex.history : []) addHist(h);
+  for (const h of Array.isArray(inc.history) ? inc.history : []) addHist(h);
+
+  let activeOrder = inc.activeOrder || null;
+  const exActive = ex.activeOrder || null;
+
+  if (activeOrder && exActive) {
+    const aKey = activeOrder.orderId && isBytes32(activeOrder.orderId) ? activeOrder.orderId.toLowerCase() : null;
+    const eKey = exActive.orderId && isBytes32(exActive.orderId) ? exActive.orderId.toLowerCase() : null;
+    if (aKey && eKey && aKey === eKey) {
+      activeOrder = pickRicherOrder(exActive, activeOrder);
+    } else if (eKey && !byId.has(eKey)) {
+      // Another tab had a distinct active order: preserve it in history instead of silently dropping it!
+      addHist(exActive);
+    }
+  } else if (!activeOrder && exActive) {
+    const eKey = exActive.orderId && isBytes32(exActive.orderId) ? exActive.orderId.toLowerCase() : null;
+    const alreadyTerminalInIncoming = eKey && byId.get(eKey)?.terminal;
+    if (!alreadyTerminalInIncoming && !exActive.terminal) {
+      // Preserve the other tab's still-open order so closing/finishing in Tab B never wipes Tab A's live order
+      activeOrder = exActive;
+    } else if (eKey) {
+      addHist(exActive);
+    }
+  }
+
+  const activeKey = activeOrder?.orderId && isBytes32(activeOrder.orderId) ? activeOrder.orderId.toLowerCase() : null;
+  if (activeKey && byId.has(activeKey)) {
+    const merged = pickRicherOrder(byId.get(activeKey), activeOrder);
+    if (merged.terminal && !inc.activeOrder) {
+      byId.set(activeKey, merged);
+      activeOrder = null;
+    } else {
+      activeOrder = merged;
+      byId.delete(activeKey);
+    }
+  }
+
+  const mergedHistory = [...byId.values(), ...anonHistory]
+    .sort((x, y) => Number(y.ended || y.started || 0) - Number(x.ended || x.started || 0))
+    .slice(0, 25);
+
+  return { v: 1, activeOrder, history: mergedHistory };
+}

@@ -1,12 +1,12 @@
 // Fely · Felynx Pro. The UI never constructs calldata or decodes contracts itself.
 import {
-  CHAINS, CHAIN_BY_ID, DEFAULT_MAX_QUOTE_AGE_MS, GLACIS_BASELINE_SECS, MIN_OPEN_SEND_TIME_LEFT_SECS,
-  MIN_REFUND_DELAY_SECS, TESTNET_CHAINS,
+  CHAINS, CHAIN_BY_ID, DEFAULT_MAX_QUOTE_AGE_MS, GLACIS_BASELINE_SECS, MIN_FILL_TIME_LEFT_SECS,
+  MIN_OPEN_SEND_TIME_LEFT_SECS, MIN_REFUND_DELAY_SECS, TESTNET_CHAINS,
   buildBridgeTxPlan, buildRefundTx, computeFeeBreakdown, createBridgeState, decodeUint256Result,
   deserializePersistedOrders, encodeAllowance, encodeBalanceOf, extractOrderIdFromReceipt, fetchIntentQuote,
   fetchOrderStatusOnChain, formatUnits, formatUsd6, generateOrderNonce, isBytes32, isNonZeroAddress,
-  isRefundEligible, mapOrderStatusToPhase, normalizeChainId, pollOrderStatus, serializePersistedOrders,
-  validateQuoteForSend,
+  isRefundEligible, mapOrderStatusToPhase, mergePersistedOrders, normalizeChainId, pollOrderStatus,
+  serializePersistedOrders, validateQuoteForSend,
 } from './fast-bridge-core.mjs';
 
 import {
@@ -240,6 +240,14 @@ function drawContours() {
 }
 
 // --- Wallet isolation, order persistence [W-1] and balances ------------------------------------
+function getOrderStorage() {
+  try {
+    return typeof globalThis.localStorage === 'undefined' ? null : globalThis.localStorage;
+  } catch {
+    return null;
+  }
+}
+
 function orderStorageKey(account = get().account) {
   if (isPreview() || !isNonZeroAddress(account)) return null;
   return `fely:orders:v1:${testnetMode ? 'testnet' : 'mainnet'}:${account.toLowerCase()}`;
@@ -247,23 +255,31 @@ function orderStorageKey(account = get().account) {
 
 function persistOrders() {
   const key = orderStorageKey();
-  if (!key || typeof globalThis.localStorage === 'undefined') return;
+  const storage = getOrderStorage();
+  if (!key || !storage) return;
   try {
-    const payload = serializePersistedOrders({ activeOrder: get().activeOrder, history });
+    const incoming = serializePersistedOrders({ activeOrder: get().activeOrder, history });
+    let existing = null;
+    try {
+      const raw = storage.getItem(key);
+      if (raw) existing = JSON.parse(raw);
+    } catch {}
+    const payload = mergePersistedOrders(existing, incoming);
     if (!payload.activeOrder && payload.history.length === 0) {
-      globalThis.localStorage.removeItem(key);
+      storage.removeItem(key);
     } else {
-      globalThis.localStorage.setItem(key, JSON.stringify(payload));
+      storage.setItem(key, JSON.stringify(payload));
     }
   } catch {}
 }
 
 function restoreOrders(account, epoch) {
   const key = orderStorageKey(account);
-  if (!key || typeof globalThis.localStorage === 'undefined') return;
+  const storage = getOrderStorage();
+  if (!key || !storage) return;
   let parsed = null;
   try {
-    const raw = globalThis.localStorage.getItem(key);
+    const raw = storage.getItem(key);
     if (raw) parsed = JSON.parse(raw);
   } catch {
     return;
@@ -302,8 +318,11 @@ function handleLiveNetworkChange(chainId) {
   stopQuotes();
   pollAbort?.abort();
   pollAbort = null;
+  // Unlock tab cleanly if user switched networks mid-action (review, openIntent, refund, recovery)
+  executing = false;
   switchingNetwork = false;
   confirmedSwitch = null;
+  $('compose').inert = false;
   review = null;
   balances.clear();
   message = '';
@@ -1401,7 +1420,7 @@ function renderReviewTerms() {
     : `${count === 3 ? 'Reset the old allowance, then approve' : 'Approve'} exactly ${amount} and open the intent.`;
   $('approvalInfo').lastElementChild.textContent = isPreview()
     ? `This demo simulates an exact approval of ${amount}. No real funds move.`
-    : `${count} wallet ${count === 1 ? 'request' : 'requests'}. ${actions}`;
+    : `${count} wallet ${count === 1 ? 'request' : 'requests'}. ${actions} Confirm promptly in your wallet before quote expiry.`;
 }
 
 function renderReview() {
@@ -1481,7 +1500,18 @@ async function walletStep(step, epoch, check, submitted) {
   }
   await verifyWallet(epoch);
   ensureSession(epoch);
-  check();
+  // [W-5] On openIntent, verify latest origin block.timestamp right before eth_sendTransaction so a
+  // lagging local clock or slow approval never broadcasts an order too close to fillDeadline!
+  let onChainNowSec = null;
+  if (step.kind === 'openIntent') {
+    try {
+      const blk = await walletRead({ method: 'eth_getBlockByNumber', params: ['latest', false] }, epoch);
+      ensureSession(epoch);
+      const ts = blk?.timestamp ? Number(BigInt(blk.timestamp)) : null;
+      if (Number.isFinite(ts) && ts > 0) onChainNowSec = ts;
+    } catch {}
+  }
+  check(onChainNowSec);
   let hash;
   try {
     hash = await boundProvider.request({ method: 'eth_sendTransaction', params: [sendTx] });
@@ -1554,10 +1584,11 @@ async function runBridgeExecution() {
     for (const step of plan.steps) {
       ensureSession(epoch);
       const opening = step.kind === 'openIntent';
-      const check = () => {
+      const check = (onChainNowSec = null) => {
         assertQuote(q);
-        // [W-5] Guard against slow wallet confirmation leaving fillDeadline too close to solver refusal floor!
-        if (opening && q.fillDeadline - seconds() < MIN_OPEN_SEND_TIME_LEFT_SECS) {
+        // [W-5] Guard against slow wallet confirmation or local clock lag leaving fillDeadline too close to solver refusal floor!
+        const effectiveNowSec = onChainNowSec != null ? Math.max(seconds(), onChainNowSec) : seconds();
+        if (opening && q.fillDeadline - effectiveNowSec < MIN_OPEN_SEND_TIME_LEFT_SECS) {
           throw new Error('Fill deadline too close to expiry. Refresh for a new quote.');
         }
         if (get().account !== get().activeOrder.account || state.getEffectiveRecipient() !== plan.recipient) {
@@ -1586,7 +1617,19 @@ async function runBridgeExecution() {
         continue;
       }
       const orderId = isPreview() ? sampleId() : extractOrderIdFromReceipt(receipt, pin(from));
-      updateOrder({ orderId, openedAtSec: seconds(), pendingHash: null, opened: true },
+      let minedAtSec = seconds();
+      if (!isPreview() && receipt?.blockNumber) {
+        try {
+          const blk = await walletRead({ method: 'eth_getBlockByNumber', params: [receipt.blockNumber, false] }, epoch);
+          const ts = blk?.timestamp ? Number(BigInt(blk.timestamp)) : null;
+          if (Number.isFinite(ts) && ts > 0) minedAtSec = ts;
+        } catch {}
+      }
+      const lateConfirmIssue = !isPreview() && q.fillDeadline - minedAtSec < MIN_FILL_TIME_LEFT_SECS
+        ? 'Confirmed near or past the fill deadline. If unfilled, trustless refund unlocks after the refund delay.'
+        : null;
+      if (lateConfirmIssue) logGuard(lateConfirmIssue, 'guard');
+      updateOrder({ orderId, openedAtSec: minedAtSec, pendingHash: null, opened: true, ...(lateConfirmIssue ? { issue: lateConfirmIssue } : {}) },
         { txPhase: 'TRACKING', openTxHash: hash || null });
       if (!orderId) {
         updateOrder({ retry: true, issue: 'Opening confirmed. Refresh the receipt to find the intent ID.' });
@@ -2204,19 +2247,24 @@ function renderTracker() {
   $('refundRow').hidden = !refundFlow || terminal || Boolean(pastReceipt) || recovering;
   if (refundFlow && !terminal) {
     const eligible = o.snap?.refundable && !o.refundPending;
-    const wrongChainForRefund = eligible && !o.simulated && get().chainId !== from.chainId;
+    const wrongAccountForRefund = eligible && !o.simulated && (!get().account || !same(o.account, get().account));
+    const wrongChainForRefund = eligible && !o.simulated && !wrongAccountForRefund && get().chainId !== from.chainId;
     $('refundCountdown').textContent = eligible ? 'Unlocked' : '';
     $('refundStatusLabel').textContent = o.simulated
       ? 'Accelerated preview. The full deposit returns to your original wallet.'
-      : wrongChainForRefund
-        ? `Switch your wallet back to ${from.name} to claim the full deposit with no protocol fee.`
-        : 'The full deposit returns to the sending wallet. No protocol fee. Wallet gas applies.';
+      : wrongAccountForRefund
+        ? `Connect the opening wallet (${short(o.account)}) to claim the full deposit with no protocol fee.`
+        : wrongChainForRefund
+          ? `Switch your wallet back to ${from.name} to claim the full deposit with no protocol fee.`
+          : 'The full deposit returns to the sending wallet. No protocol fee. Wallet gas applies.';
     $('refundBtn').textContent = o.refundPending
       ? 'Checking refund…'
-      : wrongChainForRefund
-        ? `Switch to ${from.name} to refund`
-        : 'Refund ' + amountText(q.originAmount, pay);
-    $('refundBtn').disabled = !eligible || executing || switchingNetwork;
+      : wrongAccountForRefund
+        ? `Connect ${short(o.account)} to refund`
+        : wrongChainForRefund
+          ? `Switch to ${from.name} to refund`
+          : 'Refund ' + amountText(q.originAmount, pay);
+    $('refundBtn').disabled = !eligible || wrongAccountForRefund || executing || switchingNetwork;
   }
   $('finishBtn').hidden = !terminal && !o.retry && !o.issue && !refundFlow && !o.opened;
   $('finishBtn').disabled = executing;
@@ -2256,8 +2304,149 @@ function finish() {
   handleExpiry();
 }
 
+function populateLookupOrigins() {
+  const sel = $('lookupOriginSel');
+  if (!sel) return;
+  const chains = Object.values(ACTIVE_CHAINS).filter(c => isNonZeroAddress(ACTIVE_BRIDGES[c.chainId]));
+  if (sel.childElementCount === chains.length) return;
+  sel.replaceChildren();
+  for (const c of chains) {
+    const opt = document.createElement('option');
+    opt.value = String(c.chainId);
+    opt.textContent = c.name;
+    sel.append(opt);
+  }
+}
+
+async function lookupOrderById() {
+  if (isPreview() || executing) return;
+  const rawId = $('lookupOrderIdInput')?.value?.trim() || '';
+  if (!isBytes32(rawId)) {
+    return note('lookupOrderError', 'Enter a full 64-hex intent ID starting with 0x.');
+  }
+  const origChainId = Number($('lookupOriginSel')?.value);
+  const from = CHAIN_BY_ID[origChainId];
+  if (!from || !isNonZeroAddress(ACTIVE_BRIDGES[from.chainId])) {
+    return note('lookupOrderError', 'Select a supported origin network.');
+  }
+  const origRpcUrl = ACTIVE_READ_RPCS[from.chainId];
+  if (!origRpcUrl) {
+    return note('lookupOrderError', `No pinned RPC available for ${from.name}.`);
+  }
+  note('lookupOrderError');
+  const btn = $('lookupOrderBtn');
+  if (btn) btn.disabled = true;
+  const epoch = sessionEpoch;
+  try {
+    const sig = AbortSignal.timeout(8000);
+    const origSnap = await fetchOrderStatusOnChain({
+      orderId: rawId,
+      originBridge: ACTIVE_BRIDGES[from.chainId],
+      originRpcCall: async ({ to: address, data }) => {
+        if (normalizeChainId(await jsonRpcRead(origRpcUrl, 'eth_chainId', [], sig)) !== from.chainId) {
+          throw new Error(`Unexpected ${from.name} network.`);
+        }
+        return jsonRpcRead(origRpcUrl, 'eth_call', [{ to: address, data }, 'latest'], sig);
+      },
+      originBlockTimestamp: async () => {
+        try {
+          const blk = await jsonRpcRead(origRpcUrl, 'eth_getBlockByNumber', ['latest', false], sig);
+          const ts = blk?.timestamp ? Number(BigInt(blk.timestamp)) : null;
+          return Number.isFinite(ts) && ts > 0 ? ts : null;
+        } catch { return null; }
+      },
+    });
+    if (epoch !== sessionEpoch) return;
+    if (!origSnap?.origin || origSnap.origin.status === 'NONE') {
+      return note('lookupOrderError', `Intent not found on ${from.name}. Check the network or ID.`);
+    }
+    const to = Object.values(ACTIVE_CHAINS).find(c => c.eid === Number(origSnap.origin.destEid));
+    if (!to || !pinned(from, to)) {
+      return note('lookupOrderError', 'Destination chain for this intent is not configured here.');
+    }
+    const pay = byAddress(from, origSnap.origin.originToken) || Object.values(from.tokens)[0];
+    const receive = to.tokens.USDT0 || to.tokens.USDC || Object.values(to.tokens)[0];
+    const originAmount = BigInt(origSnap.origin.originAmount);
+    const refundAfter = Number(origSnap.origin.refundAfter);
+    const fillDeadline = Math.max(1, refundAfter - MIN_REFUND_DELAY_SECS);
+    const qObj = {
+      ok: true, mode: 'direct', originChainId: from.chainId, destChainId: to.chainId,
+      originEid: from.eid, destEid: to.eid, originBridge: ACTIVE_BRIDGES[from.chainId], destBridge: ACTIVE_BRIDGES[to.chainId],
+      originToken: pay.address, destToken: receive.address, originAmount, stableOut: originAmount,
+      quotedDestAmount: originAmount, minDestAmount: originAmount, fixedFee: 0n, protocolFee: 0n, solverNet: 0n,
+      spreadBps: 0, skewBps: 0, effectiveBps: 0, fillDeadline, refundAfter, estimatedFillSecs: 5,
+    };
+    qObj.feeBreakdown = computeFeeBreakdown(qObj);
+
+    const destRpcUrl = ACTIVE_READ_RPCS[to.chainId];
+    let fullSnap = origSnap;
+    if (destRpcUrl) {
+      try {
+        fullSnap = await fetchOrderStatusOnChain({
+          orderId: rawId,
+          originBridge: ACTIVE_BRIDGES[from.chainId],
+          destBridge: ACTIVE_BRIDGES[to.chainId],
+          originRpcCall: async ({ to: address, data }) => jsonRpcRead(origRpcUrl, 'eth_call', [{ to: address, data }, 'latest'], sig),
+          destRpcCall: async ({ to: address, data }) => {
+            if (normalizeChainId(await jsonRpcRead(destRpcUrl, 'eth_chainId', [], sig)) !== to.chainId) {
+              throw new Error(`Unexpected ${to.name} network.`);
+            }
+            return jsonRpcRead(destRpcUrl, 'eth_call', [{ to: address, data }, 'latest'], sig);
+          },
+          originBlockTimestamp: async () => origSnap.originBlockTimestampSec ?? null,
+          fillDeadline,
+        });
+      } catch {}
+    }
+    if (epoch !== sessionEpoch) return;
+
+    const lookedUp = {
+      account: origSnap.origin.sender,
+      recipient: origSnap.origin.sender,
+      from, to, pay, receive,
+      simulated: false,
+      lookupOnly: true,
+      orderId: rawId,
+      started: Date.now(),
+      ended: fullSnap.terminal ? Date.now() : null,
+      openedAtSec: null,
+      approved: true,
+      opened: true,
+      delivered: Boolean(fullSnap.dest?.filled || fullSnap.phase === 'SETTLED'),
+      terminal: Boolean(fullSnap.terminal),
+      phase: fullSnap.phase,
+      q: Object.freeze(qObj),
+      snap: fullSnap,
+      issue: !same(origSnap.origin.sender, get().account || '') && fullSnap.refundable
+        ? `Connect opening wallet ${short(origSnap.origin.sender)} to claim refund.`
+        : null,
+    };
+    state.setTxState({
+      activeOrder: lookedUp,
+      txPhase: lookedUp.terminal ? 'IDLE' : 'TRACKING',
+      openTxHash: null,
+      approvalTxHash: null,
+      lastError: null,
+    });
+    if (same(origSnap.origin.sender, get().account || '')) persistOrders();
+    closeDialog();
+    setScreen('tracker');
+    logGuard(`Loaded intent ${short(rawId)} on-chain (${fullSnap.phase}).`);
+    if (!lookedUp.terminal && get().account) startLiveOrderPolling(get().activeOrder, epoch);
+  } catch (error) {
+    note('lookupOrderError', error?.message || 'Could not look up intent on-chain.');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 function renderHistory() {
   const list = $('historyList');
+  const lookupBox = $('intentLookup');
+  if (lookupBox) {
+    lookupBox.hidden = isPreview();
+    if (!lookupBox.hidden) populateLookupOrigins();
+  }
   $('tryRefund').hidden = !reviewerMode || executing || Boolean(openOrder());
   const records = [get().activeOrder, ...history].filter(Boolean);
   // Only the active row changes while the dialog is open. Preserve focus on
@@ -2458,6 +2647,25 @@ $('backToEvm').addEventListener('click', () => {
 });
 
 $('tryRefund').addEventListener('click', previewRefund);
+$('lookupOrderBtn')?.addEventListener('click', lookupOrderById);
+$('lookupOrderIdInput')?.addEventListener('input', () => note('lookupOrderError'));
+if (typeof globalThis.addEventListener === 'function') {
+  globalThis.addEventListener('storage', event => {
+    const key = orderStorageKey();
+    if (!key || event.key !== key || !event.newValue || executing) return;
+    try {
+      const incoming = JSON.parse(event.newValue);
+      const local = serializePersistedOrders({ activeOrder: get().activeOrder, history });
+      const merged = mergePersistedOrders(local, incoming);
+      const restored = deserializePersistedOrders(merged, { account: get().account, chains: ACTIVE_CHAINS, bridges: ACTIVE_BRIDGES });
+      history = restored.history;
+      if (!get().activeOrder && restored.activeOrder && !restored.activeOrder.terminal) {
+        state.setTxState({ activeOrder: restored.activeOrder, txPhase: 'TRACKING' });
+      }
+      render();
+    } catch {}
+  });
+}
 if (hasInspector) bindInspector();
 
 function bindInspector() {

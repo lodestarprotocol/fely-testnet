@@ -353,6 +353,14 @@
     </div>
     <p id="activityHint"></p>
     <div id="historyList" class="choices"></div>
+    <section id="intentLookup" class="refund" hidden>
+      <label for="lookupOrderIdInput">Look up by intent ID</label>
+      <p>Check any live intent directly on-chain by ID, even from a new browser.</p>
+      <select class="text-input" id="lookupOriginSel" aria-label="Origin network"></select>
+      <input type="text" class="text-input address" id="lookupOrderIdInput" placeholder="0x… (64-hex intent ID)" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="lookupOrderError">
+      <div class="field-error" id="lookupOrderError" role="alert" hidden></div>
+      <button type="button" class="secondary wide" id="lookupOrderBtn">Look up intent</button>
+    </section>
     <button type="button" class="secondary wide" id="tryRefund" hidden>Try a refund preview</button>
   </dialog>
   <dialog id="walletDialog" aria-labelledby="walletTitle">
