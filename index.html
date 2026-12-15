@@ -332,7 +332,13 @@
     <div id="searchBox" class="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input type="search" class="text-input" id="searchInput" placeholder="Search asset or network" aria-label="Search asset or network" aria-controls="assetList" enterkeyhint="search" spellcheck="false" autocomplete="off"></div>
     <div class="filters" id="filters" role="group" aria-label="Network"></div>
     <span class="sr" id="resultCount" role="status"></span>
-    <div class="choices" id="assetList"></div>
+    <div id="pickerResults">
+      <div class="choices" id="assetList"></div>
+      <div id="noAssets">
+        <h3 id="noAssetsTitle">No matching assets</h3>
+        <button class="secondary" type="button" id="resetSearch">Clear filters</button>
+      </div>
+    </div>
     <p id="pickerHint"></p>
   </dialog>
   <dialog id="activity" aria-labelledby="activityTitle">

@@ -12,7 +12,7 @@ import {
 import {
   CHAIN_ADD_PARAMS, DEV_API_BASE, FLARE_RPC_URL, LIVE_API_BASE, LIVE_READ_RPCS, LIVE_ROUTER_ENABLED,
   PINNED_LIVE_BRIDGES, PINNED_TESTNET_BRIDGES, TESTNET_API_BASE, TESTNET_CHAIN_ADD_PARAMS,
-  TESTNET_FLARE_RPC_URL, TESTNET_READ_RPCS, formatLiveQuoteError, isRouteLiveEnabled,
+  TESTNET_FLARE_RPC_URL, TESTNET_READ_RPCS, formatLiveQuoteError, isRouteLiveEnabled, pinnedRemoteChains,
 } from './live-config.mjs';
 
 // Simulator addresses cannot be used by the live wallet transport.
@@ -30,15 +30,18 @@ const DEMO_WALLETS = [
 const $ = id => document.getElementById(id);
 // Production live builds set `data-live-mode`; testnet builds also set `data-testnet-mode`;
 // reviewer previews set `data-review-only` (and omit Inspector).
-const testnetMode = document.documentElement.hasAttribute('data-testnet-mode');
-const liveOnlyMode = testnetMode || document.documentElement.hasAttribute('data-live-mode');
-const reviewerMode = !liveOnlyMode && (document.documentElement.hasAttribute('data-review-only') || !$('inspector'));
+const reviewOnly = document.documentElement.hasAttribute('data-review-only');
+const testnetMode = !reviewOnly && document.documentElement.hasAttribute('data-testnet-mode');
+const liveOnlyMode = !reviewOnly && (testnetMode || document.documentElement.hasAttribute('data-live-mode'));
+const reviewerMode = reviewOnly || (!liveOnlyMode && !$('inspector'));
 const hasInspector = !reviewerMode && !liveOnlyMode && Boolean($('inspector'));
 const ACTIVE_CHAINS = testnetMode ? TESTNET_CHAINS : CHAINS;
 const FLARE = ACTIVE_CHAINS.flare;
 const FLARE_RPC = testnetMode ? TESTNET_FLARE_RPC_URL : FLARE_RPC_URL;
-const EVM = testnetMode ? [ACTIVE_CHAINS.arbitrum] : [ACTIVE_CHAINS.arbitrum, ACTIVE_CHAINS.base, ACTIVE_CHAINS.ethereum];
 const ACTIVE_BRIDGES = testnetMode ? PINNED_TESTNET_BRIDGES : PINNED_LIVE_BRIDGES;
+const EVM = liveOnlyMode ? pinnedRemoteChains(ACTIVE_CHAINS, ACTIVE_BRIDGES)
+  : [ACTIVE_CHAINS.arbitrum, ACTIVE_CHAINS.base, ACTIVE_CHAINS.ethereum];
+const defaultRemote = EVM[0] || ACTIVE_CHAINS.arbitrum;
 const ACTIVE_API_BASE = testnetMode ? TESTNET_API_BASE : LIVE_API_BASE;
 const ACTIVE_READ_RPCS = testnetMode ? TESTNET_READ_RPCS : LIVE_READ_RPCS;
 const ACTIVE_CHAIN_ADD_PARAMS = testnetMode ? TESTNET_CHAIN_ADD_PARAMS : CHAIN_ADD_PARAMS;
@@ -51,9 +54,9 @@ const presets = Array.from(document.querySelectorAll('[data-preset]'), button =>
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const defaultDestToken = liveOnlyMode && !ACTIVE_ROUTER_ENABLED ? FLARE.tokens.USDT0.address : (FLARE.tokens.FXRP || FLARE.tokens.USDT0).address;
 const state = createBridgeState({
-  originChainId: ACTIVE_CHAINS.arbitrum.chainId,
+  originChainId: defaultRemote.chainId,
   destChainId: FLARE.chainId,
-  originToken: ACTIVE_CHAINS.arbitrum.tokens.USDC.address,
+  originToken: defaultRemote.tokens.USDC.address,
   destToken: defaultDestToken,
 });
 const get = state.getState;
@@ -196,7 +199,7 @@ function logGuard(msg, kind = '') {
   if (log.children.length > 30) log.lastElementChild.remove();
 }
 
-function setScreen(next, previous = null) {
+function setScreen(next, previous = null, editAmount = false) {
   screen = next;
   pastReceipt = previous;
   // A receipt can be revisited from Activity. Only reuse nodes within one visit.
@@ -204,8 +207,10 @@ function setScreen(next, previous = null) {
   for (const name of ['compose', 'review', 'tracker']) $(name).hidden = next !== name;
   render();
   const focus = next !== 'compose' ? $(next + 'Title')
-    : $('evmView').hidden ? $('xrplTab') : $('primaryCta').disabled ? $('amountInput') : $('primaryCta');
+    : $('evmView').hidden ? $('xrplTab')
+    : editAmount || $('primaryCta').disabled ? $('amountInput') : $('primaryCta');
   focus.focus({ preventScroll: true });
+  if (editAmount && focus === $('amountInput')) focus.select();
   // Returning from a tall quote or the phone keyboard can leave the next step above the viewport.
   const top = $(next).getBoundingClientRect().top;
   if (top < 0) $(next).scrollIntoView({ block: 'start' });
@@ -230,13 +235,15 @@ function drawContours() {
   }
   const canvas = $('contours');
   if (canvas.childElementCount) return;
+  const lines = document.createDocumentFragment();
   for (let i = 0; i < 38; i++) {
     const path = document.createElementNS(canvas.namespaceURI, 'path');
     const t = i / 37;
     path.setAttribute('d', `M-20 ${190 + t * 400} C260 ${210 + t * 540} 267 ${855 - t * 555} 710 452 S1190 ${29 + t * 555} 1460 ${244 + t * 254}`);
     path.setAttribute('opacity', String(.042 + .109 * Math.sin(Math.PI * t)));
-    canvas.append(path);
+    lines.append(path);
   }
+  canvas.append(lines);
 }
 
 // --- Wallet isolation, order persistence [W-1] and balances ------------------------------------
@@ -375,9 +382,11 @@ function resetSession(account, chainId, reason) {
   $('searchInput').value = '';
   $('elapsed').textContent = '';
   $('refundCountdown').textContent = '';
-  $('recoveryHash').value = '';
-  $('txRecovery').hidden = true;
-  note('recoveryError');
+  if (!reviewerMode) {
+    $('recoveryHash').value = '';
+    $('txRecovery').hidden = true;
+    note('recoveryError');
+  }
   $('trackerTitle').textContent = 'Transfer in progress';
   $('refundRow').hidden = true;
   $('refundBtn').textContent = 'Refund';
@@ -662,6 +671,23 @@ function previewOptions(pair, amount) {
   };
 }
 
+function choosePreset({ button, amount }) {
+  const s = get();
+  const value = button.dataset.preset;
+  // Compare in the same units as the pressed chip, including 500.00 vs 500.
+  if (s.amountInvalid || s.originAmountUnits !== amount) return setAmount(value, 'preset');
+  // Leave the original clock untouched. Late or invalid quotes still refresh.
+  if (!quoteAbort) {
+    const fresh = !message && !quotePaused && !s.quoteError && !s.activeOrder &&
+      remaining(s.quote) > DEFAULT_MAX_QUOTE_AGE_MS / 2;
+    if (!fresh || (s.account && !checkSend(s.quote).ok)) return setAmount(value, 'preset');
+  }
+  if (isPreview() && !s.account && !previewExample) {
+    previewExample = value;
+    note('amountHint');
+  }
+}
+
 function setAmount(value, source = 'input') {
   // A repeated shortcut must not cancel an identical solver or price read.
   if (quoteAbort && get().typedAmount === value) return;
@@ -692,6 +718,10 @@ async function requestQuote({ pendingShown = false } = {}) {
   const r = route(s);
   const seq = state.beginQuote();
   const preview = isPreview();
+  if (liveOnlyMode && !pinned(r.from, r.to)) {
+    state.setQuoteError('unpinned', seq);
+    return render();
+  }
   // [UI-H1] Enforce Phase-0 direct-only gate before requesting a live quote.
   if (!preview && !isRouteLiveEnabled(r.from, r.pay, r.to, r.receive, { routerEnabled: ACTIVE_ROUTER_ENABLED, flareChain: FLARE })) {
     state.setQuoteError('unsupported_dest_token', seq);
@@ -710,13 +740,15 @@ async function requestQuote({ pendingShown = false } = {}) {
       originChainId: s.originChainId, destChainId: s.destChainId,
       originToken: s.originToken, destToken: s.destToken, originAmount: s.originAmountUnits,
       account: s.account, recipient: state.getEffectiveRecipient(),
-    }, preview ? previewOptions(r, s.originAmountUnits) : { signal: controller.signal, flareRpcUrl: FLARE_RPC });
+    }, preview ? previewOptions(r, s.originAmountUnits) : {
+      signal: controller.signal, flareRpcUrl: FLARE_RPC, minFillTimeLeftSecs: MIN_OPEN_SEND_TIME_LEFT_SECS,
+    });
     if (epoch !== sessionEpoch || controller !== quoteAbort || seq !== get().quoteSeq) return;
     if (q.ok) {
       // The ticket only offers direct stable pairs and routed FXRP/FLR.
       // Reject display terms inconsistent with the supported route or fee cap.
       const expectsSwap = r.receive === FLARE.tokens.FXRP || r.receive === FLARE.tokens.FLR;
-      if ((!preview && !LIVE_ROUTER_ENABLED && q.mode === 'router') ||
+      if ((!preview && !ACTIVE_ROUTER_ENABLED && q.mode === 'router') ||
           (q.mode === 'router') !== expectsSwap ||
           q.protocolFee * 10_000n > q.originAmount * 30n ||
           q.protocolFee + q.fixedFee > q.feeBreakdown.totalFeeUsd6) {
@@ -769,7 +801,7 @@ function checkSend(q = get().quote) {
     if (!isRouteLiveEnabled(from, pay, to, receive, { routerEnabled: ACTIVE_ROUTER_ENABLED, flareChain: FLARE })) {
       return { ok: false, reason: 'unsupported_dest_token', message: 'This route is not enabled in Phase 0 live mode.' };
     }
-    if (!LIVE_ROUTER_ENABLED && q?.mode === 'router') {
+    if (!ACTIVE_ROUTER_ENABLED && q?.mode === 'router') {
       return { ok: false, reason: 'router_disabled_phase0', message: 'Router mode is disabled in Phase 0 live mode.' };
     }
   }
@@ -804,7 +836,7 @@ function ensurePhase0LiveRoute() {
   if (isPreview() || ACTIVE_ROUTER_ENABLED) return;
   const r = route();
   if (!isRouteLiveEnabled(r.from, r.pay, r.to, r.receive, { routerEnabled: ACTIVE_ROUTER_ENABLED, flareChain: FLARE })) {
-    const from = r.from === FLARE ? ACTIVE_CHAINS.arbitrum : r.from;
+    const from = r.from === FLARE ? defaultRemote : r.from;
     const pay = from.tokens.USDC || Object.values(from.tokens)[0];
     state.setRoute({
       originChainId: from.chainId,
@@ -839,7 +871,9 @@ function flip() {
     openPicker('reverse');
     return;
   }
-  setRoute(to, receive, from, pay);
+  // Remote USDT can be deposited, while the reverse payout uses the solver's USDC inventory.
+  const payout = !isPreview() && to === FLARE ? from.tokens.USDC : pay;
+  setRoute(to, receive, from, payout);
 }
 
 function openPicker(side) {
@@ -869,7 +903,7 @@ function openPicker(side) {
       : selected === FLARE && side === 'origin'
         ? 'USD₮0 is the supported deposit asset on Flare.'
         : !allowRouter && selected === FLARE && buying
-          ? 'Phase 0 supports direct stablecoin transfers (USDC/USDT ↔ USD₮0). FXRP and native FLR routing unlock in Phase 1.'
+          ? 'Send USDC or USDT to receive USD₮0 on Flare. Transfers from Flare pay out in USDC.'
           : 'Only assets supported for this route are shown.';
   pickerOptions = [];
   for (const chain of (selected === FLARE ? [FLARE] : EVM)) {
@@ -880,6 +914,7 @@ function openPicker(side) {
           ...(buying && allowRouter && chain.tokens.FLR ? [chain.tokens.FLR] : []),
         ];
     for (const t of tokens) {
+      if (!isPreview() && buying && chain !== FLARE && t !== chain.tokens.USDC) continue;
       const active = !reversing && chain === selected && t === (buying ? receive : pay);
       const b = button('', () => {
         if (active) return closeDialog();
@@ -899,6 +934,7 @@ function openPicker(side) {
     }
   }
   $('searchBox').hidden = pickerOptions.length < 2;
+  $('pickerResults').dataset.rows = pickerOptions.length;
   renderChoices();
   openDialog('picker');
   if (!$('searchBox').hidden && matchMedia('(pointer: fine)').matches) $('searchInput').focus();
@@ -920,18 +956,31 @@ function updateChoiceBalance({ chain, token, detail, reversing }) {
 function renderChoices() {
   const list = $('assetList');
   // Match both “Base USDC” and “USDC on Base” without depending on field order.
-  const terms = $('searchInput').value.toLowerCase().trim().replace(/\s+on\s+/g, ' ').split(/\s+/);
+  const terms = $('searchInput').value.toLowerCase().trim().replace(/(?:^|\s+)on\s+/g, ' ').trim().split(/\s+/);
   for (const b of $('filters').children) {
     const pressed = String(filter === b.dataset.key);
     if (b.getAttribute('aria-pressed') !== pressed) b.setAttribute('aria-pressed', pressed);
   }
-  const matches = pickerOptions
-    .filter(item => (!filter || item.chain.key === filter) && terms.every(term => item.search.includes(term)))
-    .map(item => item.button);
-  setText('resultCount', matches.length === 1 ? '1 asset available' : matches.length + ' assets available');
+  const matches = [];
+  let elsewhere = 0;
+  for (const item of pickerOptions) {
+    if (!terms.every(term => item.search.includes(term))) continue;
+    if (filter && item.chain.key !== filter) elsewhere++;
+    else matches.push(item.button);
+  }
+  if (!matches.length) {
+    const empty = $('noAssets');
+    if (!empty.querySelector('.intent-mark')) empty.prepend(routeArtwork());
+    const title = elsewhere ? 'No matches on ' + EVM.find(c => c.key === filter).name : 'No matching assets';
+    $('resetSearch').toggleAttribute('data-keep-query', elsewhere > 0);
+    setText('noAssetsTitle', title);
+    setText('resetSearch', elsewhere ? 'Search all networks' : 'Clear filters');
+    setText('resultCount', title);
+  } else {
+    setText('resultCount', matches.length === 1 ? '1 asset available' : matches.length + ' assets available');
+  }
   if (matches.length === list.childElementCount && matches.every((b, i) => list.children[i] === b)) return;
-  if (!matches.length && list.firstElementChild?.matches('p')) return;
-  list.replaceChildren(...(matches.length ? matches : [node('p', '', 'No supported asset matches this search.')]));
+  list.replaceChildren(...matches);
 }
 
 function routeBaseline(selectedChain) {
@@ -1511,6 +1560,7 @@ async function walletStep(step, epoch, check, submitted) {
       if (Number.isFinite(ts) && ts > 0) onChainNowSec = ts;
     } catch {}
   }
+  ensureSession(epoch);
   check(onChainNowSec);
   let hash;
   try {
@@ -1625,6 +1675,7 @@ async function runBridgeExecution() {
           if (Number.isFinite(ts) && ts > 0) minedAtSec = ts;
         } catch {}
       }
+      ensureSession(epoch);
       const lateConfirmIssue = !isPreview() && q.fillDeadline - minedAtSec < MIN_FILL_TIME_LEFT_SECS
         ? 'Confirmed near or past the fill deadline. If unfilled, trustless refund unlocks after the refund delay.'
         : null;
@@ -1852,13 +1903,9 @@ function rpcOptions(order, epoch, signal) {
 }
 
 async function readEscrow(order, rpc) {
-  const originBlockTimestampSec = typeof rpc.originBlockTimestamp === 'function'
-    ? await rpc.originBlockTimestamp()
-    : null;
   const options = {
     ...rpc, orderId: order.orderId, openedAtSec: order.openedAtSec,
     fillDeadline: order.q.fillDeadline, prevPhase: order.phase,
-    originBlockTimestampSec,
   };
   try {
     return await fetchOrderStatusOnChain(options);
@@ -2063,7 +2110,8 @@ async function refund() {
     ensureSession(epoch);
     if (!matchesEscrow(order, snap)) throw new Error('Unexpected escrow record.');
     applySnapshot(snap);
-    if (!isRefundEligible(snap).eligible) {
+    // Use the fresh on-chain decision, including its origin block time or buffered fallback.
+    if (!snap.refundable) {
       if (!snap.terminal) startLiveOrderPolling(order, epoch);
       return;
     }
@@ -2162,11 +2210,16 @@ function buildTracker(o, refundFlow) {
   const steps = trackerView?.steps ?? Array.from({ length: 4 }, buildStep);
   if (!trackerView) $('phaseGrid').replaceChildren(...steps.map(s => s.item));
   const details = $('trackerDetails');
-  details.replaceChildren(row(refundFlow ? 'Return to' : 'Recipient', refundFlow ? o.account : o.recipient, 'address'));
-  const amounts = refundFlow ? [] : outputDetails(o.q, o.receive);
+  const showDeposit = refundFlow || o.lookupOnly;
+  const accountLabel = refundFlow ? 'Return to' : o.lookupOnly ? 'Sender' : 'Recipient';
+  details.replaceChildren(row(accountLabel, showDeposit ? o.account : o.recipient, 'address'));
+  if (o.lookupOnly && !refundFlow) {
+    details.append(row('Destination', o.to.name), row('Recipient and amount', 'Unavailable in escrow record'));
+  }
+  const amounts = showDeposit ? [] : outputDetails(o.q, o.receive);
   details.append(...amounts);
   const exactLabel = amounts.length === 2 ? amounts[0].firstElementChild : null;
-  return { steps, details, refundFlow, exactLabel, hero: hero('trackerHero', o, refundFlow) };
+  return { steps, details, refundFlow, exactLabel, hero: hero('trackerHero', o, showDeposit) };
 }
 
 function showIntentId(orderId) {
@@ -2190,6 +2243,7 @@ function orderLabel(o) {
   if (o.phase === 'AWAITING_REFUND') return 'Awaiting refund';
   if (o.delivered) return 'Funds delivered';
   if (o.reportedFill) return 'Confirming delivery';
+  if (o.lookupOnly) return 'Tracking transfer';
   if (o.opened) return 'Solver filling';
   return o.approved ? 'Opening intent' : 'Exact approval';
 }
@@ -2210,6 +2264,7 @@ function renderTracker() {
   if (!refundFlow) view.hero.badge.classList.toggle('in-flight', Boolean(o.opened && !filled && !terminal));
   if (view.filled !== filled || view.returned !== returned) {
     if (refundFlow) updateHero(view.hero, returned ? 'Returned' : 'In escrow', q.originAmount, returned);
+    else if (o.lookupOnly) updateHero(view.hero, 'Deposited', q.originAmount);
     else if (receipt) updateHero(view.hero, 'Received', q.quotedDestAmount, true);
     else if (filled) updateHero(view.hero, 'Received at least', q.minDestAmount, true);
     else updateHero(view.hero, 'Expected', q.quotedDestAmount);
@@ -2224,12 +2279,14 @@ function renderTracker() {
   const confirming = o.reportedFill && !filled && !refundFlow;
   const solverNote = delivered ? `Received on ${to.name}` : settled ? 'Settlement confirmed'
     : refundFlow ? 'Fill window closed' : confirming ? `Waiting for ${to.name} confirmation`
+    : o.lookupOnly ? `Checking delivery on ${to.name}`
     : o.simulated ? 'Simulated fill in ~4s' : `Estimated fill in ${q.feeBreakdown.estimatedFillLabel}`;
-  step(1, o.approved ? 'done' : 'active', 'Exact approval', approvalNote, from, o.approve, o.approve_reset);
+  step(1, o.approved ? 'done' : 'active', o.lookupOnly ? 'Deposit' : 'Exact approval', approvalNote, from, o.approve, o.approve_reset);
   step(2, o.opened ? 'done' : o.approved ? 'active' : 'upcoming', 'Open intent',
     `${paid} on ${from.name}`, from, o.openIntent);
   step(3, filled ? 'done' : o.opened && !refundFlow ? 'active' : 'upcoming',
-    filled ? 'Solver filled' : refundFlow ? 'Unfilled' : confirming ? 'Confirming delivery' : 'Solver filling', solverNote, to, o.destHash);
+    filled ? 'Solver filled' : refundFlow ? 'Unfilled' : confirming ? 'Confirming delivery'
+      : o.lookupOnly ? 'Delivery status' : 'Solver filling', solverNote, to, o.destHash);
   step(4, terminal ? 'done' : filled || refundFlow ? 'active' : 'upcoming',
     returned ? 'Refunded' : refundFlow ? 'Trustless refund' : settled ? 'Escrow settled' : 'Escrow settlement',
     returned ? 'Returned to sender' : filled && !settled && !refundFlow ? 'Funds delivered. No action needed.' : 'On ' + from.name,
@@ -2240,9 +2297,11 @@ function renderTracker() {
     : o.pendingHash ? 'Waiting for network confirmation.'
     : !o.opened ? 'Confirm the request in your wallet.' : '';
   $('trackerSub').classList.toggle('neutral', !o.issue);
-  const recovering = Boolean(o.missingTx && !terminal && !pastReceipt);
-  $('txRecovery').hidden = !recovering;
-  $('recoverBtn').disabled = $('recoveryHash').disabled = executing;
+  const recovering = !reviewerMode && Boolean(o.missingTx && !terminal && !pastReceipt);
+  if (!reviewerMode) {
+    $('txRecovery').hidden = !recovering;
+    $('recoverBtn').disabled = $('recoveryHash').disabled = executing;
+  }
   note('trackerSub', recovering ? 'The wallet didn’t return a transaction hash. Check wallet activity before retrying.' : o.issue || info);
   $('refundRow').hidden = !refundFlow || terminal || Boolean(pastReceipt) || recovering;
   if (refundFlow && !terminal) {
@@ -2329,6 +2388,14 @@ async function lookupOrderById() {
   if (!from || !isNonZeroAddress(ACTIVE_BRIDGES[from.chainId])) {
     return note('lookupOrderError', 'Select a supported origin network.');
   }
+  // Preserve the full receipt and any pending wallet action for a known intent.
+  const current = get().activeOrder;
+  if (same(current?.orderId, rawId) && current.from.chainId === from.chainId) {
+    closeDialog();
+    setScreen('tracker');
+    if (!current.terminal) await retryTracking(current);
+    return;
+  }
   const origRpcUrl = ACTIVE_READ_RPCS[from.chainId];
   if (!origRpcUrl) {
     return note('lookupOrderError', `No pinned RPC available for ${from.name}.`);
@@ -2364,19 +2431,18 @@ async function lookupOrderById() {
     if (!to || !pinned(from, to)) {
       return note('lookupOrderError', 'Destination chain for this intent is not configured here.');
     }
-    const pay = byAddress(from, origSnap.origin.originToken) || Object.values(from.tokens)[0];
-    const receive = to.tokens.USDT0 || to.tokens.USDC || Object.values(to.tokens)[0];
+    const pay = byAddress(from, origSnap.origin.originToken);
+    if (!pay) return note('lookupOrderError', 'The deposit token for this intent is not configured here.');
     const originAmount = BigInt(origSnap.origin.originAmount);
     const refundAfter = Number(origSnap.origin.refundAfter);
+    // orders() gives the deposit and refund time, not the recipient, output token,
+    // quote or exact fill deadline. Use only the latest possible deadline for polling.
     const fillDeadline = Math.max(1, refundAfter - MIN_REFUND_DELAY_SECS);
     const qObj = {
-      ok: true, mode: 'direct', originChainId: from.chainId, destChainId: to.chainId,
+      ok: false, originChainId: from.chainId, destChainId: to.chainId,
       originEid: from.eid, destEid: to.eid, originBridge: ACTIVE_BRIDGES[from.chainId], destBridge: ACTIVE_BRIDGES[to.chainId],
-      originToken: pay.address, destToken: receive.address, originAmount, stableOut: originAmount,
-      quotedDestAmount: originAmount, minDestAmount: originAmount, fixedFee: 0n, protocolFee: 0n, solverNet: 0n,
-      spreadBps: 0, skewBps: 0, effectiveBps: 0, fillDeadline, refundAfter, estimatedFillSecs: 5,
+      originToken: pay.address, originAmount, fillDeadline, refundAfter,
     };
-    qObj.feeBreakdown = computeFeeBreakdown(qObj);
 
     const destRpcUrl = ACTIVE_READ_RPCS[to.chainId];
     let fullSnap = origSnap;
@@ -2393,7 +2459,7 @@ async function lookupOrderById() {
             }
             return jsonRpcRead(destRpcUrl, 'eth_call', [{ to: address, data }, 'latest'], sig);
           },
-          originBlockTimestamp: async () => origSnap.originBlockTimestampSec ?? null,
+          originBlockTimestampSec: origSnap.originBlockTimestampSec,
           fillDeadline,
         });
       } catch {}
@@ -2402,8 +2468,8 @@ async function lookupOrderById() {
 
     const lookedUp = {
       account: origSnap.origin.sender,
-      recipient: origSnap.origin.sender,
-      from, to, pay, receive,
+      recipient: null,
+      from, to, pay, receive: null,
       simulated: false,
       lookupOnly: true,
       orderId: rawId,
@@ -2474,7 +2540,8 @@ function renderHistory() {
       setScreen('tracker', active ? null : o);
     });
     item.disabled = executing && !active;
-    const pair = node('span', 'ticker', `${displayAmount(o.q.originAmount, o.pay).text} ${o.pay.symbol} → ${o.receive.symbol}`);
+    const deposit = `${displayAmount(o.q.originAmount, o.pay).text} ${o.pay.symbol}`;
+    const pair = node('span', 'ticker', o.lookupOnly ? deposit : `${deposit} → ${o.receive.symbol}`);
     pair.append(node('small', '', `${o.from.name} → ${o.to.name}`));
     const status = node('span', 'end', orderLabel(o));
     status.append(node('small', '', new Date(o.started).toLocaleTimeString([], { hour12: false })));
@@ -2560,6 +2627,12 @@ $('searchInput').addEventListener('keydown', event => {
     closeDialog();
   }
 });
+$('resetSearch').addEventListener('click', () => {
+  if (!$('resetSearch').hasAttribute('data-keep-query')) $('searchInput').value = '';
+  filter = '';
+  renderChoices();
+  $('searchInput').focus({ preventScroll: true });
+});
 $('assetList').addEventListener('keydown', event => {
   if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
   const row = event.target.closest('button');
@@ -2571,8 +2644,8 @@ $('assetList').addEventListener('keydown', event => {
 });
 $('flipBtn').addEventListener('click', flip);
 $('amountInput').addEventListener('input', () => setAmount($('amountInput').value));
-for (const { button: b } of presets) {
-  b.addEventListener('click', () => setAmount(b.dataset.preset, 'preset'));
+for (const preset of presets) {
+  preset.button.addEventListener('click', () => choosePreset(preset));
 }
 $('maxBtn').addEventListener('click', () => {
   const { from, pay } = route();
@@ -2606,13 +2679,13 @@ $('primaryCta').addEventListener('click', () => {
     case 'review': return startReview();
   }
 });
-function edit() {
+function edit(editAmount = false) {
   if (executing) return;
   review = null;
-  setScreen('compose');
+  setScreen('compose', null, editAmount);
   if (!remaining(get().quote)) requestQuote();
 }
-$('editBtn').addEventListener('click', edit);
+$('editBtn').addEventListener('click', () => edit(true));
 $('confirmBtn').addEventListener('click', () => {
   if (!review) return;
   if (!remaining(review.q) || !checkSend(review.q).ok) return edit();
@@ -2620,8 +2693,10 @@ $('confirmBtn').addEventListener('click', () => {
 });
 $('finishBtn').addEventListener('click', finish);
 $('refundBtn').addEventListener('click', refund);
-$('recoverBtn').addEventListener('click', recoverTransaction);
-$('recoveryHash').addEventListener('input', () => note('recoveryError'));
+if (!reviewerMode) {
+  $('recoverBtn').addEventListener('click', recoverTransaction);
+  $('recoveryHash').addEventListener('input', () => note('recoveryError'));
+}
 
 function showXrpl(show) {
   if ($('evmView').hidden === show) return;
@@ -2729,7 +2804,7 @@ function bindInspector() {
   $('clearLogBtn').addEventListener('click', () => $('guardLog').replaceChildren());
 }
 
-setText('baseline', routeBaseline(ACTIVE_CHAINS.arbitrum));
+setText('baseline', routeBaseline(defaultRemote));
 setText('comparisonNote', testnetMode
   ? 'Live testnet on Coston2 (114) ↔ Arbitrum Sepolia (421614) using verified FelynxIntentBridge 0x565c…3Cc4 and LayerZero V2 settlement.'
   : 'Fill time starts after opening. Baseline compares typical LayerZero USD₮0 OFT (~9m Arbitrum, ~18m Ethereum) and multi-hop bridge times (~12m Base). Actual times vary.');

@@ -14,13 +14,13 @@ export const PINNED_LIVE_BRIDGES = Object.freeze({
   1: null, // Ethereum Mainnet
 });
 
-// Verified live testnet FelynxIntentBridge deployments (Coston2 114 <-> Arbitrum Sepolia 421614).
+// Verified live testnet FelynxIntentBridge deployments (Round-8 C-1 patched, Coston2 114 <-> Arbitrum Sepolia 421614).
 export const PINNED_TESTNET_BRIDGES = Object.freeze({
-  114: '0x565c881707E654Fb49362830bB0b9E67C2803Cc4', // Coston2 (Blockscout Pass - Verified)
-  421614: '0x565c881707E654Fb49362830bB0b9E67C2803Cc4', // Arbitrum Sepolia (Sourcify exact_match)
+  114: '0x5c782565a2e7d3a2C5feB6101282564750A1838e', // Coston2 (Round-8 C-1 patched)
+  421614: '0xEE5fcBD6858b31e9c7FE32a364450458B2Ac742C', // Arbitrum Sepolia (Round-8 C-1 patched)
 });
 
-// Phase-0 ships direct stablecoin corridors ONLY (USDC/USDT <-> USDt0).
+// Phase 0 accepts USDC and USDT deposits. The solver pays out USDC on remote chains.
 // Flip to `true` in Phase-1 once router mode (FXRP / native FLR) is armed on mainnet.
 export const LIVE_ROUTER_ENABLED = false;
 
@@ -88,25 +88,28 @@ export const TESTNET_CHAIN_ADD_PARAMS = Object.freeze({
   }),
 });
 
-/**
- * Returns true if at least one Flare <-> EVM corridor has locally pinned non-zero bridges on both ends.
- */
+// The build and the asset picker must agree on which networks have deployed bridges.
+export function pinnedRemoteChains(chains, bridges) {
+  if (!isNonZeroAddress(bridges?.[chains.flare.chainId])) return [];
+  return [chains.arbitrum, chains.base, chains.ethereum].filter(
+    (chain) => chain && isNonZeroAddress(bridges?.[chain.chainId]),
+  );
+}
+
 export function hasAnyPinnedLiveCorridor(bridges = PINNED_LIVE_BRIDGES) {
-  if (!isNonZeroAddress(bridges?.[14])) return false;
-  return [42161, 8453, 1].some((cid) => isNonZeroAddress(bridges?.[cid]));
+  return pinnedRemoteChains(CHAINS, bridges).length > 0;
 }
 
 /**
  * Returns true if the Coston2 <-> Arbitrum Sepolia testnet corridor has locally pinned non-zero bridges on both ends.
  */
 export function hasAnyPinnedTestnetCorridor(bridges = PINNED_TESTNET_BRIDGES) {
-  return isNonZeroAddress(bridges?.[TESTNET_CHAINS.flare.chainId]) &&
-    isNonZeroAddress(bridges?.[TESTNET_CHAINS.arbitrum.chainId]);
+  return pinnedRemoteChains(TESTNET_CHAINS, bridges).length > 0;
 }
 
 /**
  * Determine whether a token pair is enabled in live mode.
- * In Phase-0 (`routerEnabled: false`), only direct stablecoin routes (EVM USDC/USDT <-> Flare USDt0)
+ * In Phase-0 (`routerEnabled: false`), only direct stablecoin routes (USDC/USDT to USDt0, USDt0 to USDC)
  * are offered; FXRP and native FLR router routes remain showcase-only in Simulator mode until Phase 1.
  */
 export function isRouteLiveEnabled(
@@ -118,16 +121,25 @@ export function isRouteLiveEnabled(
 ) {
   if (!fromChain || !toChain || !payToken || !receiveToken) return false;
   if (fromChain.chainId === toChain.chainId) return false;
-  const isFlareDest = toChain.chainId === flareChain.chainId;
-  const isFlareOrig = fromChain.chainId === flareChain.chainId;
-  if (!isFlareDest && !isFlareOrig) return false;
-  const flareStableAddr = flareChain.tokens.USDT0.address.toLowerCase();
-  if (isFlareOrig && payToken.address.toLowerCase() !== flareStableAddr) {
-    return false;
-  }
-  const isRouterDest = isFlareDest && receiveToken.address.toLowerCase() !== flareStableAddr;
-  if (isRouterDest && !routerEnabled) return false;
-  return true;
+  const network = flareChain?.chainId === TESTNET_CHAINS.flare.chainId ? TESTNET_CHAINS : CHAINS;
+  const flare = network.flare;
+  if (flareChain?.chainId !== flare.chainId) return false;
+  const fromFlare = fromChain.chainId === flare.chainId;
+  if (!fromFlare && toChain.chainId !== flare.chainId) return false;
+
+  // Match both token addresses to the selected networks. Symbols alone cannot
+  // distinguish, for example, Arbitrum USDC from Base USDC.
+  const remoteId = fromFlare ? toChain.chainId : fromChain.chainId;
+  const remote = Object.values(network).find((chain) => chain.chainId === remoteId);
+  if (!remote) return false;
+  const matches = (token, expected) => typeof token.address === 'string' &&
+    token.address.toLowerCase() === expected?.address.toLowerCase();
+  const stable = fromFlare ? receiveToken : payToken;
+  if (!matches(stable, remote.tokens.USDC) && !matches(stable, remote.tokens.USDT)) return false;
+  if (fromFlare) return matches(payToken, flare.tokens.USDT0) && matches(receiveToken, remote.tokens.USDC);
+  if (matches(receiveToken, flare.tokens.USDT0)) return true;
+  return routerEnabled === true &&
+    (matches(receiveToken, flare.tokens.FXRP) || matches(receiveToken, flare.tokens.FLR));
 }
 
 /**
@@ -145,6 +157,8 @@ export function formatLiveQuoteError(reason, { isPreview = false } = {}) {
     return 'Solver liquidity on the destination chain is temporarily low. Try a smaller amount.';
   }
   if (r === 'origin_bridge_paused') return 'New transfers are temporarily paused on this network.';
+  if (r === 'unpinned') return 'Bridge addresses for this route are awaiting verification.';
+  if (r === 'solver_dry_run') return 'The solver is in rehearsal mode. Live transfers are unavailable.';
   if (r === 'solver_halted') return 'Fast fills are temporarily paused for safety checks. Please try again shortly.';
   if (r === 'solver_busy_retry') return 'Solver is busy right now. Please refresh in a moment.';
   if (r === 'depeg_guard_triggered') return 'Stablecoin peg spread is temporarily outside safety limits.';
@@ -154,7 +168,9 @@ export function formatLiveQuoteError(reason, { isPreview = false } = {}) {
   if (r === 'fill_deadline_too_far' || r === 'fill_deadline_too_close') {
     return 'Quote timing window expired. Please refresh.';
   }
-  if (r === 'inconsistent_quote') return 'The quote did not match this route or fee limit. Please refresh.';
+  if (r === 'inconsistent_quote' || r === 'quote_origin_token_mismatch' || r === 'quote_dest_token_mismatch') {
+    return 'The quote did not match this route or fee limit. Please refresh.';
+  }
   if (r === 'router_price_oracle_required' || r.includes('ftso')) {
     return 'Couldn\u2019t verify the price on Flare. Refresh the quote.';
   }

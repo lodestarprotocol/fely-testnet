@@ -1327,6 +1327,8 @@ export async function fetchIntentQuote(
     throw new RangeError('originAmount: must be > 0');
   }
 
+  // Charge solver, network and price verification latency to the quote's lifetime.
+  const quotedAt = Number(nowMs());
   const res = await fetchImpl(`${base}/v1/intent/quote`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -1370,6 +1372,9 @@ export async function fetchIntentQuote(
     };
   }
 
+  if (data.dryRun === true) {
+    return { ok: false, reason: 'solver_dry_run', status: res.status };
+  }
   if (data.mode !== 'direct' && data.mode !== 'router') {
     return { ok: false, reason: 'invalid_quote_mode', status: res.status };
   }
@@ -1466,6 +1471,12 @@ export async function fetchIntentQuote(
     return { ok: false, reason: 'quote_dest_chain_mismatch', status: res.status };
   }
   if (
+    data.originToken !== undefined &&
+    String(data.originToken).toLowerCase() !== params.originToken.toLowerCase()
+  ) {
+    return { ok: false, reason: 'quote_origin_token_mismatch', status: res.status };
+  }
+  if (
     data.destToken !== undefined &&
     String(data.destToken).toLowerCase() !== params.destToken.toLowerCase()
   ) {
@@ -1489,12 +1500,12 @@ export async function fetchIntentQuote(
     return { ok: false, reason: eidCheck.reason, message: eidCheck.message, status: res.status };
   }
 
-  const quotedAt = Number(nowMs());
-  const nowSec = Math.floor(quotedAt / 1000);
+  const nowSec = Math.floor(Number(nowMs()) / 1000);
   const dlCheck = checkQuoteDeadlines({
     fillDeadline: data.fillDeadline,
     refundAfter: data.refundAfter,
     nowSec,
+    minFillTimeLeftSecs,
     maxClientFillWindowSecs,
     maxClientRefundDelaySecs,
   });
@@ -2522,6 +2533,8 @@ export async function fetchOrderStatus(
  * Accepts either:
  *   - `rpcCall({ chain: 'origin' | 'dest', to, data })` returning hex string
  *   - OR separate `originRpcCall({ to, data })` and `destRpcCall({ to, data })`
+ * Supply `originBlockTimestampSec` or an async `originBlockTimestamp()` for the exact refund clock.
+ * The local clock buffer still applies when that read is unavailable.
  */
 export async function fetchOrderStatusOnChain({
   rpcCall,
@@ -2532,6 +2545,7 @@ export async function fetchOrderStatusOnChain({
   orderId,
   fillDeadline = null,
   originBlockTimestampSec = null,
+  originBlockTimestamp = null,
   nowSec = () => Math.floor(Date.now() / 1000),
   prevPhase = null,
   openedAtSec = null,
@@ -2558,14 +2572,25 @@ export async function fetchOrderStatusOnChain({
         ? (p) => rpcCall({ chain: 'dest', ...p })
         : null;
 
-  const ordersHex = await callOrigin({ to: originBridge, data: encodeOrders(orderId) });
-  const orig = decodeOrdersResult(ordersHex);
-
-  let dest = null;
-  if (isNonZeroAddress(destBridge) && callDest) {
-    const fillsHex = await callDest({ to: destBridge, data: encodeFills(orderId) });
-    dest = decodeFillsResult(fillsHex);
+  // The independent read-only calls can overlap. Either required contract read
+  // failing still rejects the snapshot. Only the optional clock can be missing.
+  async function readOrigin() {
+    return decodeOrdersResult(await callOrigin({ to: originBridge, data: encodeOrders(orderId) }));
   }
+  async function readDest() {
+    if (!isNonZeroAddress(destBridge) || !callDest) return null;
+    return decodeFillsResult(await callDest({ to: destBridge, data: encodeFills(orderId) }));
+  }
+  async function readClock() {
+    try {
+      const ts = originBlockTimestampSec ?? (typeof originBlockTimestamp === 'function' ? await originBlockTimestamp() : null);
+      const seconds = Number(ts);
+      return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : null;
+    } catch {
+      return null;
+    }
+  }
+  const [orig, dest, blockTime] = await Promise.all([readOrigin(), readDest(), readClock()]);
 
   const originPayload = Object.freeze({
     status: orig.status,
@@ -2577,22 +2602,15 @@ export async function fetchOrderStatusOnChain({
     feeBps: orig.feeBps,
   });
 
-  const hasBlockTime =
-    originBlockTimestampSec !== null &&
-    originBlockTimestampSec !== undefined &&
-    Number.isFinite(Number(originBlockTimestampSec)) &&
-    Number(originBlockTimestampSec) > 0;
-  const effectiveNowSec = hasBlockTime ? Math.floor(Number(originBlockTimestampSec)) : nowSec();
-
   const phaseInfo = mapOrderStatusToPhase(
     { orderId, origin: originPayload, dest },
     {
-      nowSec: effectiveNowSec,
+      nowSec: blockTime ?? nowSec(),
       prevPhase,
       openedAtSec,
       fillDeadline,
       clockBufferSecs,
-      isOnChainBlockTime: hasBlockTime,
+      isOnChainBlockTime: blockTime !== null,
     },
   );
 
@@ -2600,6 +2618,7 @@ export async function fetchOrderStatusOnChain({
     ok: true,
     source: 'onchain',
     orderId,
+    originBlockTimestampSec: blockTime,
     origin: originPayload,
     dest,
     ...phaseInfo,
@@ -2743,7 +2762,8 @@ function serializeSingleOrder(o) {
   if (!o || typeof o !== 'object' || o.simulated || o.example) return null;
   // Persist only orders that were actually submitted, opened, or awaiting recovery/refund
   if (!o.opened && !o.orderId && !o.pendingHash && !o.missingTx && !o.refundPending && !o.terminal) return null;
-  if (!o.q || !o.from || !o.to || !o.pay || !o.receive || !isNonZeroAddress(o.account)) return null;
+  const lookupOnly = o.lookupOnly === true && isBytes32(o.orderId);
+  if (!o.q || !o.from || !o.to || !o.pay || (!lookupOnly && !o.receive) || !isNonZeroAddress(o.account)) return null;
   const q = o.q;
   const optHash = (h) => (isBytes32(h) ? h : null);
   const missingTx =
@@ -2760,12 +2780,13 @@ function serializeSingleOrder(o) {
 
   return {
     v: 1,
+    lookupOnly,
     account: o.account,
-    recipient: isNonZeroAddress(o.recipient) ? o.recipient : o.account,
+    recipient: lookupOnly ? null : isNonZeroAddress(o.recipient) ? o.recipient : o.account,
     originChainId: Number(o.from.chainId),
     destChainId: Number(o.to.chainId),
     originToken: o.pay.address,
-    destToken: o.receive.address,
+    destToken: lookupOnly ? null : o.receive.address,
     originBridge: q.originBridge || null,
     destBridge: q.destBridge || null,
     orderId: optHash(o.orderId),
@@ -2788,7 +2809,10 @@ function serializeSingleOrder(o) {
     refundHash: optHash(o.refundHash),
     pendingHash: optHash(o.pendingHash),
     missingTx,
-    q: {
+    q: lookupOnly ? {
+      originAmount: BigInt(q.originAmount).toString(),
+      refundAfter: Number(q.refundAfter),
+    } : {
       mode: q.mode === 'router' ? 'router' : 'direct',
       originChainId: Number(q.originChainId),
       destChainId: Number(q.destChainId),
@@ -2873,14 +2897,15 @@ function hydrateSingleOrder(raw, { account, chains, bridges }) {
   const pinnedOrig = bridges?.[from.chainId];
   const pinnedDest = bridges?.[to.chainId];
   if (!isNonZeroAddress(pinnedOrig) || !isNonZeroAddress(pinnedDest)) return null;
-  if (raw.originBridge && raw.originBridge.toLowerCase() !== pinnedOrig.toLowerCase()) return null;
-  if (raw.destBridge && raw.destBridge.toLowerCase() !== pinnedDest.toLowerCase()) return null;
+  if (raw.originBridge && (!isNonZeroAddress(raw.originBridge) || raw.originBridge.toLowerCase() !== pinnedOrig.toLowerCase())) return null;
+  if (raw.destBridge && (!isNonZeroAddress(raw.destBridge) || raw.destBridge.toLowerCase() !== pinnedDest.toLowerCase())) return null;
 
   const findTok = (chain, addr) =>
     Object.values(chain.tokens || {}).find((t) => String(t.address).toLowerCase() === String(addr || '').toLowerCase());
+  const lookupOnly = raw.lookupOnly === true && isBytes32(raw.orderId);
   const pay = findTok(from, raw.originToken);
-  const receive = findTok(to, raw.destToken);
-  if (!pay || !receive) return null;
+  const receive = lookupOnly ? null : findTok(to, raw.destToken);
+  if (!pay || (!lookupOnly && !receive)) return null;
 
   if (!raw.q || typeof raw.q !== 'object') return null;
   let originAmount;
@@ -2892,23 +2917,26 @@ function hydrateSingleOrder(raw, { account, chains, bridges }) {
   let solverNet;
   try {
     originAmount = toBigIntStrict(raw.q.originAmount, 'originAmount');
-    stableOut = toBigIntStrict(raw.q.stableOut, 'stableOut');
-    quotedDestAmount = toBigIntStrict(raw.q.quotedDestAmount, 'quotedDestAmount');
-    minDestAmount = toBigIntStrict(raw.q.minDestAmount, 'minDestAmount');
-    fixedFee = toBigIntStrict(raw.q.fixedFee ?? 0n, 'fixedFee');
-    protocolFee = toBigIntStrict(raw.q.protocolFee ?? 0n, 'protocolFee');
-    solverNet = toBigIntStrict(raw.q.solverNet ?? 0n, 'solverNet');
+    if (!lookupOnly) {
+      stableOut = toBigIntStrict(raw.q.stableOut, 'stableOut');
+      quotedDestAmount = toBigIntStrict(raw.q.quotedDestAmount, 'quotedDestAmount');
+      minDestAmount = toBigIntStrict(raw.q.minDestAmount, 'minDestAmount');
+      fixedFee = toBigIntStrict(raw.q.fixedFee ?? 0n, 'fixedFee');
+      protocolFee = toBigIntStrict(raw.q.protocolFee ?? 0n, 'protocolFee');
+      solverNet = toBigIntStrict(raw.q.solverNet ?? 0n, 'solverNet');
+      if (minDestAmount <= 0n || quotedDestAmount <= 0n) return null;
+    }
   } catch {
     return null;
   }
-  if (originAmount <= 0n || minDestAmount <= 0n || quotedDestAmount <= 0n) return null;
-  const fillDeadline = Number(raw.q.fillDeadline);
+  if (originAmount <= 0n) return null;
   const refundAfter = Number(raw.q.refundAfter);
-  if (!Number.isSafeInteger(fillDeadline) || !Number.isSafeInteger(refundAfter) || refundAfter < fillDeadline + MIN_REFUND_DELAY_SECS) {
+  const fillDeadline = lookupOnly ? refundAfter - MIN_REFUND_DELAY_SECS : Number(raw.q.fillDeadline);
+  if (!Number.isSafeInteger(fillDeadline) || fillDeadline <= 0 || !Number.isSafeInteger(refundAfter) || refundAfter < fillDeadline + MIN_REFUND_DELAY_SECS) {
     return null;
   }
 
-  const recipient = isValidRecipientAddress(raw.recipient) ? raw.recipient : raw.account;
+  const recipient = lookupOnly ? null : isValidRecipientAddress(raw.recipient) ? raw.recipient : raw.account;
   const optHash = (h) => (isBytes32(h) ? h : null);
   const orderId = optHash(raw.orderId);
 
@@ -2930,8 +2958,7 @@ function hydrateSingleOrder(raw, { account, chains, bridges }) {
   }
 
   const qObj = {
-    ok: true,
-    mode: raw.q.mode === 'router' ? 'router' : 'direct',
+    ok: !lookupOnly,
     originChainId: from.chainId,
     destChainId: to.chainId,
     originEid: from.eid,
@@ -2939,24 +2966,25 @@ function hydrateSingleOrder(raw, { account, chains, bridges }) {
     originBridge: pinnedOrig,
     destBridge: pinnedDest,
     originToken: pay.address,
-    destToken: receive.address,
     originAmount,
-    stableOut,
-    quotedDestAmount,
-    minDestAmount,
-    fixedFee,
-    protocolFee,
-    solverNet,
-    spreadBps: Number(raw.q.spreadBps || 0),
-    skewBps: Number(raw.q.skewBps || 0),
-    effectiveBps: Number(raw.q.effectiveBps || 0),
     fillDeadline,
     refundAfter,
-    estimatedFillSecs: Number(raw.q.estimatedFillSecs || 5),
   };
-  qObj.feeBreakdown = computeFeeBreakdown(qObj);
+  if (!lookupOnly) {
+    Object.assign(qObj, {
+      mode: raw.q.mode === 'router' ? 'router' : 'direct',
+      destToken: receive.address,
+      stableOut, quotedDestAmount, minDestAmount, fixedFee, protocolFee, solverNet,
+      spreadBps: Number(raw.q.spreadBps || 0),
+      skewBps: Number(raw.q.skewBps || 0),
+      effectiveBps: Number(raw.q.effectiveBps || 0),
+      estimatedFillSecs: Number(raw.q.estimatedFillSecs || 5),
+    });
+    qObj.feeBreakdown = computeFeeBreakdown(qObj);
+  }
 
   return {
+    lookupOnly,
     account: raw.account,
     recipient,
     from,
@@ -3029,6 +3057,8 @@ function pickRicherOrder(a, b) {
   const ra = orderProgressRank(a);
   const rb = orderProgressRank(b);
   if (rb !== ra) return rb > ra ? b : a;
+  // At the same phase, preserve the original quote over an ID-only lookup.
+  if (Boolean(a.lookupOnly) !== Boolean(b.lookupOnly)) return a.lookupOnly ? b : a;
   const ta = Number(a.ended || a.started || 0);
   const tb = Number(b.ended || b.started || 0);
   return tb >= ta ? b : a;

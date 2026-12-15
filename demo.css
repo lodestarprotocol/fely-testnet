@@ -634,14 +634,37 @@ dialog .wide { margin-top: 16px; }
   text-align: left;
 }
 .text-input:focus { border-color: var(--violet); }
+.text-input::placeholder { color: var(--dim); }
 .text-input[aria-invalid="true"] { border-color: var(--error); }
 #pickerHint { margin: 10px 2px 1px; font-size: 12px; }
 .search { position: relative; }
 .search .icon { position: absolute; left: 12px; top: calc(50% - 8px); color: var(--muted); }
 .search input { padding-left: 38px; }
 .filters { margin: 13px 0 6px; display: flex; flex-wrap: wrap; gap: 6px; }
-.filters button { padding: 3px 10px; min-height: 30px; display: flex; gap: 6px; }
+.filters button { padding: 3px 10px; min-height: 36px; display: flex; gap: 6px; }
 .filters svg { width: 16px; height: 16px; }
+/* Keep search and network controls stationary as results narrow, including in the bottom sheet. */
+#pickerResults {
+  --row-height: 63px;
+  --row-gap: 3px;
+  display: grid;
+  min-height: calc(var(--rows, 1) * (var(--row-height) + var(--row-gap)) - var(--row-gap));
+}
+#pickerResults[data-rows="2"] { --rows: 2; }
+#pickerResults[data-rows="3"] { --rows: 3; }
+#pickerResults[data-rows="4"] { --rows: 4; }
+#pickerResults[data-rows="5"] { --rows: 5; }
+#assetList { gap: var(--row-gap); align-content: start; }
+#assetList:empty { display: none; }
+#assetList > button {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) 17px;
+  min-height: var(--row-height);
+}
+#assetList:not(:empty) + #noAssets { display: none; }
+#noAssets { align-self: center; text-align: center; }
+#noAssets .intent-mark { display: block; width: 74px; height: auto; margin: 0 auto 12px; }
+#resetSearch { margin: 12px auto 0; color: var(--violet); }
 .choices { display: grid; gap: 3px; }
 .choices button {
   display: flex;
@@ -764,6 +787,9 @@ dialog .wide { margin-top: 16px; }
   #connectBtn { font-size: 12px; padding: 6px 9px; }
 }
 @media (max-width: 375px) {
+  .filters { gap: 3px; }
+  .filters button { flex: 1 0 auto; gap: 4px; padding-inline: 5px; }
+  #assetList > button { gap: 8px; padding-inline: 8px; }
   .route-pair .intent-mark { width: 32px; }
   .route-pair { gap: 4px; }
   .hero .coin { width: 23px; height: 23px; }
