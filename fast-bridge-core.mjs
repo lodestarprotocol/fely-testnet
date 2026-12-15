@@ -2772,6 +2772,16 @@ function serializeStep(step, from) {
   };
 }
 
+const MAX_VERIFIED_FUTURE_SKEW_MS = 60_000;
+
+function sanitizeVerifiedAt(val, nowMs = Date.now()) {
+  if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return null;
+  const v = Math.floor(val);
+  // [W14-2] Reject future-dated / tampered persisted timestamps so a forged verifiedAt can never beat live on-chain truth!
+  if (v > nowMs + MAX_VERIFIED_FUTURE_SKEW_MS) return null;
+  return v;
+}
+
 function serializeSingleOrder(o) {
   if (!o || typeof o !== 'object' || o.simulated || o.example) return null;
   // Persist only orders that were actually submitted, opened, or awaiting prompt/recovery/refund
@@ -2800,7 +2810,8 @@ function serializeSingleOrder(o) {
     started: Number(o.started || Date.now()),
     ended: o.ended ? Number(o.ended) : null,
     openedAtSec: o.openedAtSec != null ? Number(o.openedAtSec) : null,
-    verifiedAt: typeof o.verifiedAt === 'number' && Number.isFinite(o.verifiedAt) && o.verifiedAt > 0 ? Math.floor(o.verifiedAt) : null,
+    verifiedAt: sanitizeVerifiedAt(o.verifiedAt),
+    promptUpdatedAt: sanitizeVerifiedAt(o.promptUpdatedAt),
     approved: Boolean(o.approved),
     opened: Boolean(o.opened),
     delivered: Boolean(o.delivered),
@@ -3030,7 +3041,8 @@ function hydrateSingleOrder(raw, { account, chains, bridges }) {
     started: Number(raw.started || Date.now()),
     ended: raw.ended ? Number(raw.ended) : null,
     openedAtSec: raw.openedAtSec != null ? Number(raw.openedAtSec) : null,
-    verifiedAt: typeof raw.verifiedAt === 'number' && Number.isFinite(raw.verifiedAt) && raw.verifiedAt > 0 ? Math.floor(raw.verifiedAt) : null,
+    verifiedAt: sanitizeVerifiedAt(raw.verifiedAt),
+    promptUpdatedAt: sanitizeVerifiedAt(raw.promptUpdatedAt),
     approved: Boolean(raw.approved),
     opened: Boolean(raw.opened || orderId),
     delivered: Boolean(raw.delivered),
@@ -3101,38 +3113,69 @@ function orderProgressRank(o) {
   return score;
 }
 
-function pickRicherOrder(a, b) {
+function pickRicherOrder(a, b, nowMs = Date.now()) {
   if (!a) return b || null;
   if (!b) return a;
-  // [W13-5] A fresher ground-truth on-chain verification (`verifiedAt`) ALWAYS overrides stale or tampered persisted flags!
-  const va = typeof a.verifiedAt === 'number' && Number.isFinite(a.verifiedAt) ? a.verifiedAt : 0;
-  const vb = typeof b.verifiedAt === 'number' && Number.isFinite(b.verifiedAt) ? b.verifiedAt : 0;
-  if (va !== vb) return vb > va ? b : a;
+  // [W13-5 / W14-2] A fresher ground-truth on-chain verification (`verifiedAt`) overrides stale/tampered persisted flags,
+  // while future-dated/forged persisted `verifiedAt` (> now + 60s) is clamped to 0 so it can NEVER beat live on-chain truth!
+  const va = sanitizeVerifiedAt(a.verifiedAt, nowMs) || 0;
+  const vb = sanitizeVerifiedAt(b.verifiedAt, nowMs) || 0;
+  if (va !== vb) {
+    const winner = vb > va ? b : a;
+    const other = winner === b ? a : b;
+    // Preserve non-conflicting local tx metadata (openIntent / refundHash / destHash / settleHash) if winner lacks them
+    if (
+      (!winner.openIntent && other.openIntent) ||
+      (!winner.refundHash && other.refundHash) ||
+      (!winner.destHash && other.destHash && winner.delivered) ||
+      (!winner.settleHash && other.settleHash && winner.phase === 'SETTLED')
+    ) {
+      return {
+        ...winner,
+        openIntent: winner.openIntent || other.openIntent || null,
+        refundHash: winner.refundHash || other.refundHash || null,
+        destHash: winner.destHash || (winner.delivered ? other.destHash : null) || null,
+        settleHash: winner.settleHash || (winner.phase === 'SETTLED' ? other.settleHash : null) || null,
+      };
+    }
+    return winner;
+  }
   const ra = orderProgressRank(a);
   const rb = orderProgressRank(b);
   if (rb !== ra) return rb > ra ? b : a;
   // At the same phase, preserve the original quote over an ID-only lookup.
   if (Boolean(a.lookupOnly) !== Boolean(b.lookupOnly)) return a.lookupOnly ? b : a;
+  // [W14-4] At identical phase/rank, prefer promptOpen:false over stale promptOpen:true (e.g. UnknownSubmission or tab close)
+  if (Boolean(a.promptOpen) !== Boolean(b.promptOpen)) return a.promptOpen ? b : a;
   const ta = Number(a.ended || a.started || 0);
   const tb = Number(b.ended || b.started || 0);
   return tb >= ta ? b : a;
 }
 
 /**
- * [W-1 / W12-5 / W13-7] Match two persisted orders representing the same logical transfer across lifecycle
- * upgrades (localId -> openIntent tx hash -> canonical orderId), while NEVER merging two distinct on-chain orderIds!
+ * [W-1 / W12-5 / W13-7 / W14-5] Match two persisted orders representing the same logical transfer:
+ *   1. If BOTH carry canonical `orderId`s -> match ONLY if `aOid === bOid` (NEVER merge two distinct escrows!).
+ *   2. Match by `expectedOrderId` (or `orderId === expectedOrderId`) or `localId` BEFORE checking `openIntent` hash,
+ *      so a sped-up/duplicate tx hash (`hO2`) with the same `localId` collapses into the same logical transfer
+ *      instead of splitting and demoting a live mined escrow into history!
+ *   3. Fallback to matching `openIntent` tx hash when `localId` is absent.
  */
 function sameOrderIdentity(a, b) {
   if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
   const aOid = typeof a.orderId === 'string' && isBytes32(a.orderId) ? a.orderId.toLowerCase() : null;
   const bOid = typeof b.orderId === 'string' && isBytes32(b.orderId) ? b.orderId.toLowerCase() : null;
   if (aOid && bOid) return aOid === bOid;
-  const aTx = typeof a.openIntent === 'string' && isBytes32(a.openIntent) ? a.openIntent.toLowerCase() : null;
-  const bTx = typeof b.openIntent === 'string' && isBytes32(b.openIntent) ? b.openIntent.toLowerCase() : null;
-  if (aTx && bTx) return aTx === bTx;
+  const aExp = typeof a.expectedOrderId === 'string' && isBytes32(a.expectedOrderId) ? a.expectedOrderId.toLowerCase() : null;
+  const bExp = typeof b.expectedOrderId === 'string' && isBytes32(b.expectedOrderId) ? b.expectedOrderId.toLowerCase() : null;
+  if (aExp && bExp && aExp === bExp) return true;
+  if (aOid && bExp && aOid === bExp) return true;
+  if (bOid && aExp && bOid === aExp) return true;
   if (typeof a.localId === 'string' && a.localId.length > 0 && typeof b.localId === 'string' && b.localId.length > 0) {
     return a.localId.toLowerCase() === b.localId.toLowerCase();
   }
+  const aTx = typeof a.openIntent === 'string' && isBytes32(a.openIntent) ? a.openIntent.toLowerCase() : null;
+  const bTx = typeof b.openIntent === 'string' && isBytes32(b.openIntent) ? b.openIntent.toLowerCase() : null;
+  if (aTx && bTx) return aTx === bTx;
   return false;
 }
 

@@ -74,7 +74,7 @@ let executing = false;
 let connecting = false;
 let switchingNetwork = false;
 let confirmedSwitch = null;
-let quoteAbort, pollAbort, quoteDebounce, clockTimer, previewUnlockTimer;
+let quoteAbort, pollAbort, quoteDebounce, clockTimer, previewUnlockTimer, promptHeartbeatTimer, remotePromptWatchTimer;
 let clockDue = 0;
 let quotePaused = false;
 let walletIndex = 0;
@@ -298,6 +298,8 @@ function persistOrderForAccount(targetAccount, activeOrder, clearedId = null, ac
     } else {
       storage.setItem(key, JSON.stringify(payload));
     }
+    // [W14-9] Clear stale storage warning once writes succeed again!
+    if (same(targetAccount, get().account)) storageWarning = false;
     return payload;
   } catch {
     if (activeOrder && !activeOrder.simulated && !activeOrder.example) flagStorageUnavailable();
@@ -418,9 +420,46 @@ function handleLiveNetworkChange(chainId) {
   logGuard('Network changed. Active transfer preserved.', 'guard');
   if (get().account) loadBalances();
   const order = get().activeOrder;
-  if (order && !order.simulated && !order.terminal && order.orderId && pinned(order.from, order.to)) {
+  // [W14-3] Also restart on-chain verification polling for `unverifiedRestore` orders across chainChanged!
+  if (order && !order.simulated && (!order.terminal || order.unverifiedRestore) && order.orderId && pinned(order.from, order.to)) {
     startLiveOrderPolling(order, epoch);
   }
+}
+
+function stopPromptTimers() {
+  clearTimeout(promptHeartbeatTimer);
+  promptHeartbeatTimer = null;
+  clearTimeout(remotePromptWatchTimer);
+  remotePromptWatchTimer = null;
+}
+
+function startLocalPromptHeartbeat(epoch, localId) {
+  stopPromptTimers();
+  const beat = () => {
+    const cur = get().activeOrder;
+    if (epoch !== sessionEpoch || !executing || !cur?.promptOpen || (localId && cur.localId !== localId)) {
+      stopPromptTimers();
+      return;
+    }
+    state.setTxState({ activeOrder: { ...cur, promptUpdatedAt: Date.now() } });
+    persistOrders();
+    promptHeartbeatTimer = setTimeout(beat, 4_000);
+  };
+  promptHeartbeatTimer = setTimeout(beat, 4_000);
+}
+
+function watchRemotePromptLiveness(expectedLocalId) {
+  clearTimeout(remotePromptWatchTimer);
+  remotePromptWatchTimer = setTimeout(() => {
+    remotePromptWatchTimer = null;
+    if (executing) return;
+    const cur = get().activeOrder;
+    if (!cur || !cur.promptOpen || (expectedLocalId && cur.localId !== expectedLocalId)) return;
+    updateOrder({
+      promptOpen: false,
+      issue: 'The wallet prompt in another tab stopped responding. Paste the transaction hash or verify on-chain before clearing.',
+    });
+  }, 10_000);
 }
 
 function stopQuotes() {
@@ -436,6 +475,7 @@ function resetSession(account, chainId, reason) {
   pollAbort?.abort();
   pollAbort = null;
   clearTimeout(previewUnlockTimer);
+  stopPromptTimers();
   switchingNetwork = false;
   confirmedSwitch = null;
   connecting = executing = quotePaused = false;
@@ -1677,10 +1717,13 @@ function isApprovalOnlyOrder(o) {
   );
 }
 
-// [W13-1 / W13-2] Fail-closed on-chain escrow + pending-nonce verification before EVER clearing an openIntent record:
+// [W13-1 / W13-2 / W14-1] Strict TOCTOU-free sandwich verification before EVER clearing an openIntent record:
 //   1. Requires saved `expectedOrderId` from pre-send eth_call simulation.
-//   2. Reads `orders(expectedOrderId)` on the pinned origin bridge — if NOT NONE, adopts it (NEVER clears!).
-//   3. Compares `eth_getTransactionCount(account, 'pending')` vs `'latest'` — refuses if pending != latest or unreadable!
+//   2. Reads `eth_getTransactionCount(account, 'pending')` & `'latest'` BEFORE reading `orders()` — refuses if pending != latest!
+//   3. Reads `orders(expectedOrderId)` at `'latest'` AFTER verifying mempool empty — if NOT NONE, adopts it (NEVER clears!).
+//   4. Re-reads `eth_getTransactionCount(account, 'pending')` & `'latest'` AFTER `orders()` — refuses if nonce moved or pending != latest!
+//   Because `orders[id]` is monotonic (NONE -> OPEN -> SETTLED/REFUNDED) and nonces never decrease,
+//   `pending1 === latest1 === N` -> `orders === NONE` -> `pending2 === latest2 === N` eliminates the mining TOCTOU window!
 async function verifyNoOpenOrderOnChain(order, epoch) {
   if (!order || !order.from || !isNonZeroAddress(order.account)) {
     return { ok: false, reason: 'Cannot verify transfer state. Check your wallet activity.' };
@@ -1710,13 +1753,52 @@ async function verifyNoOpenOrderOnChain(order, epoch) {
     return jsonRpcRead(origRpcUrl, method, params, sig);
   };
 
-  let origSnap;
-  try {
-    origSnap = await fetchOrderStatusOnChain({
+  const readNonces = async () => {
+    const pHex = await callOriginRpc('eth_getTransactionCount', [order.account, 'pending']);
+    const lHex = await callOriginRpc('eth_getTransactionCount', [order.account, 'latest']);
+    if (typeof pHex !== 'string' || typeof lHex !== 'string' || !/^0x[0-9a-fA-F]+$/.test(pHex) || !/^0x[0-9a-fA-F]+$/.test(lHex)) {
+      throw new Error('invalid_nonce');
+    }
+    return { pending: BigInt(pHex), latest: BigInt(lHex) };
+  };
+
+  const readOrder = () =>
+    fetchOrderStatusOnChain({
       orderId: expectedId,
       originBridge: origBridge,
       originRpcCall: ({ to: address, data }) => callOriginRpc('eth_call', [{ to: address, data }, 'latest']),
     });
+
+  // Step 1: Check orders(expectedOrderId) first so an already-mined escrow is ALWAYS adopted immediately,
+  // even if the user has another unrelated pending transaction in their mempool.
+  let firstSnap;
+  try {
+    firstSnap = await readOrder();
+  } catch {
+    return { ok: false, reason: 'Cannot reach the bridge RPC to verify whether the transfer opened. Keep tracking and retry.' };
+  }
+  if (!firstSnap?.origin) {
+    return { ok: false, reason: 'Could not read bridge escrow state. Keep tracking and retry.' };
+  }
+  if (firstSnap.origin.status !== 'NONE') {
+    return { ok: false, adopt: true, orderId: expectedId, origSnap: firstSnap };
+  }
+
+  // Step 2: Verify mempool is empty BEFORE sandwich orders() read
+  let noncesBefore;
+  try {
+    noncesBefore = await readNonces();
+  } catch {
+    return { ok: false, reason: 'Cannot verify pending wallet transactions right now. Check your wallet activity before clearing.' };
+  }
+  if (noncesBefore.pending !== noncesBefore.latest) {
+    return { ok: false, reason: 'Your wallet still has a pending transaction in flight. Wait for it to confirm or drop before clearing.' };
+  }
+
+  // Step 3: Re-read orders(expectedOrderId) AFTER confirming pending === latest
+  let origSnap;
+  try {
+    origSnap = await readOrder();
   } catch {
     return { ok: false, reason: 'Cannot reach the bridge RPC to verify whether the transfer opened. Keep tracking and retry.' };
   }
@@ -1727,19 +1809,22 @@ async function verifyNoOpenOrderOnChain(order, epoch) {
     return { ok: false, adopt: true, orderId: expectedId, origSnap };
   }
 
-  let pendingHex;
-  let latestHex;
+  // Step 4: Confirm nonces did NOT advance while orders() was read (closes TOCTOU mining race!)
+  let noncesAfter;
   try {
-    pendingHex = await callOriginRpc('eth_getTransactionCount', [order.account, 'pending']);
-    latestHex = await callOriginRpc('eth_getTransactionCount', [order.account, 'latest']);
+    noncesAfter = await readNonces();
   } catch {
-    return { ok: false, reason: 'Cannot verify pending wallet transactions right now. Check your wallet activity before clearing.' };
+    return { ok: false, reason: 'Cannot re-verify pending wallet transactions right now. Check your wallet activity before clearing.' };
   }
-  if (typeof pendingHex !== 'string' || typeof latestHex !== 'string' || !/^0x[0-9a-fA-F]+$/.test(pendingHex) || !/^0x[0-9a-fA-F]+$/.test(latestHex)) {
-    return { ok: false, reason: 'Wallet nonce check unavailable. Check your wallet activity before clearing.' };
-  }
-  if (BigInt(pendingHex) !== BigInt(latestHex)) {
-    return { ok: false, reason: 'Your wallet still has a pending transaction in flight. Wait for it to confirm or drop before clearing.' };
+  if (noncesAfter.pending !== noncesAfter.latest || noncesAfter.latest !== noncesBefore.latest) {
+    // Nonce moved during verification — re-read orders() once so a just-mined escrow is immediately adopted!
+    try {
+      const reSnap = await readOrder();
+      if (reSnap?.origin && reSnap.origin.status !== 'NONE') {
+        return { ok: false, adopt: true, orderId: expectedId, origSnap: reSnap };
+      }
+    } catch {}
+    return { ok: false, reason: 'Wallet transaction activity changed during verification. Check your wallet activity and retry.' };
   }
   return { ok: true };
 }
@@ -1765,7 +1850,12 @@ async function adoptVerifiedOrderOnTracker(order, orderId, origSnap, epoch) {
       });
     } catch {}
   }
-  if (epoch !== sessionEpoch) return;
+  // [W14-7] Allow adoption even if user switched networks mid-prompt, as long as connected account still owns this order!
+  const cur = get().activeOrder;
+  if (!cur || !same(cur.account, order.account) || (order.localId && cur.localId && cur.localId !== order.localId)) return;
+  const activeEpoch = sessionEpoch;
+  const prevVerified = typeof cur.verifiedAt === 'number' && cur.verifiedAt <= Date.now() + 60_000 ? cur.verifiedAt : 0;
+  stopPromptTimers();
   updateOrder({
     orderId,
     opened: true,
@@ -1776,7 +1866,7 @@ async function adoptVerifiedOrderOnTracker(order, orderId, origSnap, epoch) {
     promptOpen: false,
     retry: false,
     unverifiedRestore: false,
-    verifiedAt: Date.now(),
+    verifiedAt: Math.max(Date.now(), prevVerified + 1),
     delivered: Boolean(fullSnap.dest?.filled || fullSnap.phase === 'SETTLED'),
     terminal: Boolean(fullSnap.terminal),
     ended: fullSnap.terminal ? Date.now() : null,
@@ -1785,7 +1875,7 @@ async function adoptVerifiedOrderOnTracker(order, orderId, origSnap, epoch) {
     issue: 'Found this transfer already on-chain — tracking automatically.',
   }, { txPhase: fullSnap.terminal ? 'IDLE' : 'TRACKING' });
   setScreen('tracker');
-  if (!fullSnap.terminal) startLiveOrderPolling(get().activeOrder, epoch);
+  if (!fullSnap.terminal) startLiveOrderPolling(get().activeOrder, activeEpoch);
 }
 
 async function readReceipt(txHash, target, epoch) {
@@ -1867,19 +1957,22 @@ async function walletStep(step, epoch, check, submitted, beforeSend = null) {
   const sentAccount = get().account;
   const sentOrder = get().activeOrder ? { ...get().activeOrder } : null;
   const sentLocalId = sentOrder?.localId || null;
+  if (step.kind === 'openIntent' && sentLocalId) startLocalPromptHeartbeat(epoch, sentLocalId);
   let hash;
   try {
     hash = await boundProvider.request({ method: 'eth_sendTransaction', params: [sendTx] });
   } catch (error) {
+    stopPromptTimers();
     if (isUserRejectionError(error)) {
-      // [W13-2] Even on 4001/ACTION_REJECTED for openIntent, verify on-chain escrow + pending nonce
-      // BEFORE clearing the write-ahead record so a "rejected-but-sent" wallet never allows double deposit!
+      // [W13-2 / W14-7] Even on 4001/ACTION_REJECTED (including after mid-prompt chainChanged!),
+      // run strict sandwich on-chain verification before clearing!
       if (step.kind === 'openIntent' && sentOrder) {
-        const checkRes = await verifyNoOpenOrderOnChain(sentOrder, epoch);
+        const checkRes = await verifyNoOpenOrderOnChain(sentOrder, sessionEpoch);
+        const cur = get().activeOrder;
+        const sameActiveOrder = Boolean(cur && same(cur.account, sentAccount) && (!sentLocalId || cur.localId === sentLocalId));
         if (checkRes.adopt) {
-          const cur = get().activeOrder;
-          if (cur && same(cur.account, sentAccount) && (!sentLocalId || cur.localId === sentLocalId)) {
-            await adoptVerifiedOrderOnTracker(cur, checkRes.orderId, checkRes.origSnap, epoch);
+          if (sameActiveOrder) {
+            await adoptVerifiedOrderOnTracker(cur, checkRes.orderId, checkRes.origSnap, sessionEpoch);
             const adoptedErr = new Error('Found this transfer already on-chain.');
             adoptedErr.adoptedOnChain = true;
             throw adoptedErr;
@@ -1895,7 +1988,20 @@ async function walletStep(step, epoch, check, submitted, beforeSend = null) {
           throw new UnknownSubmission(step, 'Transfer opened on-chain.');
         }
         if (!checkRes.ok) {
+          // If network changed mid-prompt (stale epoch), still clear promptOpen:false & retry:false so #txRecovery unlocks cleanly!
+          if (epoch !== sessionEpoch && sameActiveOrder) {
+            updateOrder({ missingTx: step, recoveryStep: step, promptOpen: false, retry: false, issue: checkRes.reason });
+          }
           throw new UnknownSubmission(step, checkRes.reason);
+        }
+        // Verified safe to clear! If network changed mid-prompt (stale epoch), clear directly here instead of leaving promptOpen trapped!
+        if (epoch !== sessionEpoch && sameActiveOrder) {
+          state.setTxState({ activeOrder: null, txPhase: 'IDLE', openTxHash: null, approvalTxHash: null, lastError: error.message });
+          persistOrders(sentLocalId ? `${sentLocalId}@1` : null);
+          message = 'Transfer stopped before opening. Check your wallet and review again.';
+          setScreen('compose');
+          handleExpiry();
+          throw error;
         }
       }
       const cur = get().activeOrder;
@@ -1906,8 +2012,13 @@ async function walletStep(step, epoch, check, submitted, beforeSend = null) {
       }
       throw error;
     }
+    const cur = get().activeOrder;
+    if (epoch !== sessionEpoch && cur && same(cur.account, sentAccount) && (!sentLocalId || cur.localId === sentLocalId)) {
+      updateOrder({ missingTx: step, recoveryStep: step, promptOpen: false, retry: false, issue: 'The wallet did not return a transaction hash.' });
+    }
     throw new UnknownSubmission(step);
   }
+  stopPromptTimers();
   // [W10-3 / W12-4] Record any valid returned tx hash BEFORE ensureSession(epoch) — even if the user
   // switched networks OR switched accounts while the wallet popup was open!
   if (isBytes32(hash)) {
@@ -2028,6 +2139,7 @@ async function runBridgeExecution() {
                 missingTx: s,
                 recoveryStep: s,
                 promptOpen: true,
+                promptUpdatedAt: Date.now(),
                 ...(expectedId ? { expectedOrderId: expectedId } : {}),
               }))
             : null,
@@ -2142,10 +2254,11 @@ function applySnapshot(snap) {
       order.reportedFill === snap.reportedFill && !order.action && !order.retry) return;
   // Fetch once in the background, without holding the execution lock for a balance read.
   if (snap.terminal && !order.simulated) loadBalances();
+  const prevVerified = typeof order.verifiedAt === 'number' && order.verifiedAt <= Date.now() + 60_000 ? order.verifiedAt : 0;
   updateOrder({
     snap, phase: snap.phase, terminal: Boolean(snap.terminal), delivered, refundPending: refunding,
     destHash, settleHash, reportedFill: snap.reportedFill, unverifiedRestore: false,
-    ...(snap.source === 'onchain' ? { verifiedAt: Date.now() } : {}),
+    ...(snap.source === 'onchain' ? { verifiedAt: Math.max(Date.now(), prevVerified + 1) } : {}),
     ended: snap.terminal ? (order.ended || Date.now()) : null,
     issue: '', retry: Boolean(refunding), action: null,
   }, { txPhase: snap.terminal ? 'IDLE' : 'TRACKING' });
@@ -2410,7 +2523,10 @@ async function dismissUnconfirmedRecovery() {
     if (merged?.activeOrder && !merged.activeOrder.terminal && same(merged.activeOrder.account, get().account)) {
       const restored = deserializePersistedOrders(merged, { account: get().account, chains: ACTIVE_CHAINS, bridges: ACTIVE_BRIDGES });
       if (restored.activeOrder) {
-        state.setTxState({ activeOrder: { ...restored.activeOrder, retry: !restored.activeOrder.orderId }, txPhase: 'TRACKING' });
+        state.setTxState({ activeOrder: { ...restored.activeOrder, retry: !restored.activeOrder.orderId && !restored.activeOrder.missingTx }, txPhase: 'TRACKING' });
+        if (restored.activeOrder.orderId && pinned(restored.activeOrder.from, restored.activeOrder.to)) {
+          startLiveOrderPolling(get().activeOrder, sessionEpoch);
+        }
         render();
         return;
       }
@@ -2444,7 +2560,10 @@ async function dismissUnconfirmedRecovery() {
     if (merged?.activeOrder && !merged.activeOrder.terminal && same(merged.activeOrder.account, get().account)) {
       const restored = deserializePersistedOrders(merged, { account: get().account, chains: ACTIVE_CHAINS, bridges: ACTIVE_BRIDGES });
       if (restored.activeOrder) {
-        state.setTxState({ activeOrder: { ...restored.activeOrder, retry: !restored.activeOrder.orderId }, txPhase: 'TRACKING' });
+        state.setTxState({ activeOrder: { ...restored.activeOrder, retry: !restored.activeOrder.orderId && !restored.activeOrder.missingTx }, txPhase: 'TRACKING' });
+        if (restored.activeOrder.orderId && pinned(restored.activeOrder.from, restored.activeOrder.to)) {
+          startLiveOrderPolling(get().activeOrder, sessionEpoch);
+        }
         render();
         return;
       }
@@ -2462,7 +2581,7 @@ async function dismissUnconfirmedRecovery() {
 
 // A receipt timeout is not proof of failure. Only re-read the original hash.
 async function retryTracking(order) {
-  if (executing || order.simulated || isPreview() || order.terminal || order.missingTx) return;
+  if (executing || order.simulated || isPreview() || (order.terminal && !order.unverifiedRestore) || order.missingTx) return;
   const epoch = sessionEpoch;
   executing = true;
   render();
@@ -2480,14 +2599,20 @@ async function retryTracking(order) {
       if (!isBytes32(hash)) throw new Error('No valid transaction hash.');
       const receipt = await readReceipt(hash, approval ? order.pay.address : pin(order.from), epoch);
       ensureSession(epoch);
-      if (get().activeOrder?.terminal) return;
+      if (get().activeOrder?.terminal && !get().activeOrder?.unverifiedRestore) return;
       if (!receipt) {
-        // [W13-3] If an approval tx was sped up or dropped, re-read on-chain allowance before staying stuck!
+        // [W13-3 / W14-6] Directly read on-chain ERC-20 allowance (no assertQuote/TTL dependency!)
+        // and check allowance === 0n for approve_reset or allowance >= originAmount for approve!
         if (approval) {
           try {
-            const curAllow = await readAllowance(order.q, epoch);
+            const allowRaw = await walletRead(
+              { method: 'eth_call', params: [{ to: order.pay.address, data: encodeAllowance(order.account, pin(order.from)) }, 'latest'] },
+              epoch,
+            );
             ensureSession(epoch);
-            if (curAllow >= order.q.originAmount) {
+            const curAllow = decodeUint256Result(allowRaw);
+            const satisfied = order.action === 'approve_reset' ? curAllow === 0n : curAllow >= BigInt(order.q.originAmount);
+            if (satisfied) {
               const clearedToken = order?.localId ? `${order.localId}@0` : null;
               state.setTxState({ activeOrder: null, txPhase: 'IDLE', openTxHash: null, approvalTxHash: null });
               const merged = persistOrders(clearedToken);
@@ -2496,10 +2621,15 @@ async function retryTracking(order) {
                 if (synced.activeOrder) {
                   state.setTxState({ activeOrder: { ...synced.activeOrder, retry: !synced.activeOrder.orderId && !synced.activeOrder.missingTx }, txPhase: 'TRACKING', openTxHash: synced.activeOrder.openIntent || null });
                   setScreen('tracker');
+                  if (synced.activeOrder.orderId && pinned(synced.activeOrder.from, synced.activeOrder.to)) {
+                    startLiveOrderPolling(get().activeOrder, epoch);
+                  }
                   return;
                 }
               }
-              message = 'Approval confirmed. Review a fresh quote before opening.';
+              message = order.action === 'approve_reset'
+                ? 'Allowance reset confirmed. Review a fresh quote to approve and open.'
+                : 'Approval confirmed. Review a fresh quote before opening.';
               setScreen('compose');
               return;
             }
@@ -2557,7 +2687,7 @@ async function retryTracking(order) {
     updateOrder({ retry: false, issue: '' });
     startLiveOrderPolling(get().activeOrder, epoch);
   } catch (error) {
-    if (epoch === sessionEpoch && !get().activeOrder?.terminal) {
+    if (epoch === sessionEpoch && (!get().activeOrder?.terminal || get().activeOrder?.unverifiedRestore)) {
       logGuard(error.message, 'guard');
       updateOrder({ issue: 'Check the linked receipt, then refresh status. No new transfer will be submitted.', retry: true });
     }
@@ -2940,7 +3070,7 @@ async function lookupOrderById() {
   if (same(current?.orderId, rawId) && current.from.chainId === from.chainId) {
     closeDialog();
     setScreen('tracker');
-    if (!current.terminal) await retryTracking(current);
+    if (!current.terminal || current.unverifiedRestore) await retryTracking(current);
     return;
   }
   // [W10-2 / W12-3] Never overwrite an already-confirmed active transfer with a different intent,
@@ -3320,12 +3450,37 @@ $('tryRefund').addEventListener('click', previewRefund);
 $('lookupOrderBtn')?.addEventListener('click', lookupOrderById);
 $('lookupOrderIdInput')?.addEventListener('input', () => note('lookupOrderError'));
 if (typeof globalThis.addEventListener === 'function') {
+  // [W14-4] On clean tab close / reload while a wallet prompt is open, drop promptOpen so other open tabs
+  // immediately gain recovery visibility (still gated by full on-chain verification!).
+  const releasePromptOnUnload = () => {
+    stopPromptTimers();
+    const cur = get().activeOrder;
+    if (cur && cur.promptOpen && !cur.simulated && !cur.orderId) {
+      persistOrderForAccount(cur.account, { ...cur, promptOpen: false }, null, history);
+    }
+  };
+  globalThis.addEventListener('pagehide', releasePromptOnUnload);
+  globalThis.addEventListener('beforeunload', releasePromptOnUnload);
+
   globalThis.addEventListener('storage', event => {
     const key = orderStorageKey();
-    if (!key || event.key !== key || !event.newValue || executing) return;
+    if (!key || event.key !== key || executing) return;
     try {
-      const incoming = JSON.parse(event.newValue);
       const curActive = get().activeOrder;
+      // [W14-4] Handle storage.removeItem(key) (`event.newValue === null`): when another tab verified a safe clear
+      // and removed the key, clear a matching non-confirmed prompt/pre-open order here instead of deadlocking!
+      if (!event.newValue) {
+        clearTimeout(remotePromptWatchTimer);
+        remotePromptWatchTimer = null;
+        history = [];
+        if (curActive && !curActive.simulated && !curActive.orderId && !isBytes32(curActive.openIntent)) {
+          state.setTxState({ activeOrder: null, txPhase: 'IDLE', openTxHash: null, approvalTxHash: null, lastError: null });
+          if (screen === 'tracker') setScreen('compose');
+        }
+        render();
+        return;
+      }
+      const incoming = JSON.parse(event.newValue);
       const local = serializePersistedOrders({ activeOrder: curActive, history, account: get().account });
       const merged = mergePersistedOrders(local, incoming);
       const restored = deserializePersistedOrders(merged, { account: get().account, chains: ACTIVE_CHAINS, bridges: ACTIVE_BRIDGES });
@@ -3335,7 +3490,15 @@ if (typeof globalThis.addEventListener === 'function') {
           !curActive ||
           (!curActive.orderId && Boolean(restored.activeOrder.orderId)) ||
           (!curActive.openIntent && Boolean(restored.activeOrder.openIntent)) ||
-          (!curActive.missingTx && Boolean(restored.activeOrder.missingTx));
+          (!curActive.missingTx && Boolean(restored.activeOrder.missingTx)) ||
+          (Boolean(curActive.promptOpen) && !restored.activeOrder.promptOpen) ||
+          (curActive.localId && restored.activeOrder.localId && curActive.localId !== restored.activeOrder.localId);
+        if (restored.activeOrder.promptOpen) {
+          watchRemotePromptLiveness(restored.activeOrder.localId);
+        } else {
+          clearTimeout(remotePromptWatchTimer);
+          remotePromptWatchTimer = null;
+        }
         if (progressed) {
           const needsRetry = !restored.activeOrder.orderId && !restored.activeOrder.missingTx;
           state.setTxState({
@@ -3343,7 +3506,21 @@ if (typeof globalThis.addEventListener === 'function') {
             txPhase: 'TRACKING',
             openTxHash: restored.activeOrder.openIntent || null,
           });
+          if (restored.activeOrder.orderId && pinned(restored.activeOrder.from, restored.activeOrder.to)) {
+            startLiveOrderPolling(get().activeOrder, sessionEpoch);
+          }
         }
+      } else if (!restored.activeOrder) {
+        clearTimeout(remotePromptWatchTimer);
+        remotePromptWatchTimer = null;
+        if (curActive && !curActive.simulated && !curActive.orderId && !isBytes32(curActive.openIntent)) {
+          state.setTxState({ activeOrder: null, txPhase: 'IDLE', openTxHash: null, approvalTxHash: null, lastError: null });
+          if (screen === 'tracker') setScreen('compose');
+        }
+      } else if (restored.activeOrder.terminal && curActive && same(curActive.orderId, restored.activeOrder.orderId)) {
+        clearTimeout(remotePromptWatchTimer);
+        remotePromptWatchTimer = null;
+        state.setTxState({ activeOrder: restored.activeOrder, txPhase: 'IDLE' });
       }
       render();
     } catch {}
