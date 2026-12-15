@@ -324,12 +324,13 @@ function verifyRestoredOrderOnChain(order, epoch) {
           setScreen('tracker');
           startLiveOrderPolling(updated, epoch);
         }
-      } else if (get().activeOrder && !get().activeOrder.terminal) {
+      } else if (get().activeOrder && (!get().activeOrder.terminal || get().activeOrder.unverifiedRestore)) {
         startLiveOrderPolling(get().activeOrder, epoch);
       }
     })
     .catch(() => {
-      if (epoch === sessionEpoch && get().activeOrder && same(get().activeOrder.orderId, order.orderId) && !get().activeOrder.terminal) {
+      if (epoch === sessionEpoch && get().activeOrder && same(get().activeOrder.orderId, order.orderId) &&
+          (!get().activeOrder.terminal || get().activeOrder.unverifiedRestore)) {
         startLiveOrderPolling(get().activeOrder, epoch);
       }
     });
@@ -351,7 +352,7 @@ function restoreOrders(account, epoch) {
   history = restored.history;
   if (restored.activeOrder) {
     const active = restored.activeOrder;
-    // [W10-5 / W12-7] NEVER blindly trust persisted delivered/terminal/snap flags; always verify ground-truth on-chain!
+    // [W10-5 / W12-7 / W13-5] NEVER trust persisted delivered/terminal/snap flags; always verify ground-truth on-chain!
     const needsOnChainRecheck = Boolean(active.orderId && pinned(active.from, active.to));
     const needsPromptRecovery = Boolean(active.missingTx && !active.terminal && !active.orderId);
     const needsRetry = !active.terminal && !active.orderId && !active.missingTx;
@@ -359,30 +360,29 @@ function restoreOrders(account, epoch) {
       ? {
           ...active,
           promptOpen: false,
-          issue: 'A wallet request was in progress before reload. Paste its transaction hash below, track by Intent ID, or clear if nothing was sent.',
+          issue: 'A wallet request was in progress before reload. Paste its transaction hash below, track by Intent ID, or verify on-chain before clearing.',
         }
       : needsRetry
         ? { ...active, retry: true, issue: 'Transfer restored after reload. Refresh status to check its receipt.' }
         : needsOnChainRecheck
-          ? { ...active, unverifiedRestore: true }
+          ? { ...active, unverifiedRestore: true, issue: 'Verifying saved transfer status on-chain…' }
           : active;
     state.setTxState({
       activeOrder: hydrated,
-      txPhase: hydrated.terminal ? 'IDLE' : 'TRACKING',
+      txPhase: hydrated.terminal && !hydrated.unverifiedRestore ? 'IDLE' : 'TRACKING',
       openTxHash: hydrated.openIntent || null,
       approvalTxHash: hydrated.approve || null,
       lastError: null,
     });
     logGuard(`Restored ${hydrated.orderId ? short(hydrated.orderId) : 'pending transfer'} from local storage.`);
-    if (!hydrated.terminal) {
+    if (!hydrated.terminal || hydrated.unverifiedRestore) {
       setScreen('tracker');
     }
     if (needsOnChainRecheck) {
       verifyRestoredOrderOnChain(hydrated, epoch);
-      if (!hydrated.terminal) return;
-    } else if (!hydrated.terminal) {
       return;
     }
+    if (!hydrated.terminal) return;
   }
   render();
 }
@@ -1335,7 +1335,7 @@ function renderActions(s = get(), { from, to } = route(s)) {
   else if (!pending && q && !remaining(q)) issue = 'Quote expired. Refresh to review the latest amounts.';
   else if (!pending && s.account && q && !invalid && !check.ok && check.reason !== 'wrong_network') issue = check.message;
   note('guardAlert', issue);
-  if (s.activeOrder) setMainAction(s.activeOrder.terminal ? 'View receipt' : 'View active transfer', 'track', 'history');
+  if (s.activeOrder) setMainAction(s.activeOrder.terminal && !s.activeOrder.unverifiedRestore ? 'View receipt' : 'View active transfer', 'track', 'history');
   else if (connecting) setMainAction('Connecting…');
   else if (switchingNetwork) setMainAction('Switching network…');
   else if (invalid) setMainAction('Check recipient address');
@@ -1478,27 +1478,43 @@ async function checkSmartContractRecipient(recipient, from, to, epoch) {
   }
 }
 
-// [W12-9] Pre-approve on-chain bridge pause and token cap check (blocks before wasting gas on approve).
+class BridgePrecheckError extends Error {}
+class WriteAheadStorageError extends Error {}
+
+// [W12-9 / W13-6] Independent pre-approve on-chain bridge pause and token cap checks (fail-closed on RPC error!).
 async function checkBridgeOpenableOnChain(q, from, epoch) {
   if (isPreview()) return;
   const bridge = pin(from);
   if (!isNonZeroAddress(bridge)) return;
+  let pauseRpcErr = null;
   try {
     const pausedRaw = await walletRead({ method: 'eth_call', params: [{ to: bridge, data: '0x8f7cc229' }, 'latest'] }, epoch);
     ensureSession(epoch);
     if (typeof pausedRaw === 'string' && /^0x[0-9a-fA-F]{64,}$/.test(pausedRaw) && decodeUint256Result(pausedRaw) !== 0n) {
-      throw new Error('Bridge is currently paused for new transfers.');
-    }
-    const capData = '0x28d609bd' + q.originToken.slice(2).toLowerCase().padStart(64, '0');
-    const capRaw = await walletRead({ method: 'eth_call', params: [{ to: bridge, data: capData }, 'latest'] }, epoch);
-    ensureSession(epoch);
-    if (typeof capRaw === 'string' && /^0x[0-9a-fA-F]{64,}$/.test(capRaw)) {
-      const cap = decodeUint256Result(capRaw);
-      if (cap === 0n) throw new Error('This token is not currently enabled on this bridge.');
-      if (BigInt(q.originAmount) > cap) throw new Error('Transfer amount exceeds the current on-chain bridge limit.');
+      throw new BridgePrecheckError('Bridge is currently paused for new transfers.');
     }
   } catch (err) {
-    if (err?.message && /paused|not currently enabled|exceeds the current on-chain/i.test(err.message)) throw err;
+    if (err instanceof BridgePrecheckError) throw err;
+    if (epoch !== sessionEpoch) throw err;
+    pauseRpcErr = err;
+  }
+
+  let capRaw;
+  try {
+    const capData = '0x28d609bd' + q.originToken.slice(2).toLowerCase().padStart(64, '0');
+    capRaw = await walletRead({ method: 'eth_call', params: [{ to: bridge, data: capData }, 'latest'] }, epoch);
+    ensureSession(epoch);
+  } catch (err) {
+    if (epoch !== sessionEpoch) throw err;
+    throw new BridgePrecheckError('Could not verify on-chain bridge limit. Try again.');
+  }
+  if (typeof capRaw === 'string' && /^0x[0-9a-fA-F]{64,}$/.test(capRaw)) {
+    const cap = decodeUint256Result(capRaw);
+    if (cap === 0n) throw new BridgePrecheckError('This token is not currently enabled on this bridge.');
+    if (BigInt(q.originAmount) > cap) throw new BridgePrecheckError('Transfer amount exceeds the current on-chain bridge limit.');
+  }
+  if (pauseRpcErr) {
+    throw new BridgePrecheckError('Could not verify bridge pause status on-chain. Try again.');
   }
 }
 
@@ -1537,7 +1553,9 @@ async function startReview() {
   } catch (error) {
     if (epoch === sessionEpoch) {
       logGuard(error.message, 'guard');
-      message = 'Could not verify this transfer. Check your wallet or refresh the quote.';
+      message = error instanceof BridgePrecheckError
+        ? error.message
+        : 'Could not verify this transfer. Check your wallet or refresh the quote.';
     }
   } finally {
     if (epoch === sessionEpoch) {
@@ -1636,17 +1654,138 @@ function wait(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 // explicit failure is the only evidence that permits a new transfer.
 class TransactionReverted extends Error {}
 class UnknownSubmission extends Error {
-  constructor(step) {
-    super('The wallet did not return a transaction hash.');
+  constructor(step, detail = 'The wallet did not return a transaction hash.') {
+    super(detail);
     this.step = step;
   }
 }
 
+// [W13-2] Only match strict EIP-1193 / ethers rejection codes — NEVER match free-text error messages!
 function isUserRejectionError(error) {
   if (!error) return false;
-  if (error.code === 4001 || error.code === 'ACTION_REJECTED') return true;
-  const msg = String(error.message || error.shortMessage || '');
-  return /\b0x6985\b|denied by the user|condition of use not satisfied|user rejected|user denied|rejected the request/i.test(msg);
+  return error.code === 4001 || error.code === 'ACTION_REJECTED';
+}
+
+function isApprovalOnlyOrder(o) {
+  return Boolean(
+    o &&
+      !o.orderId &&
+      !o.opened &&
+      !isBytes32(o.openIntent) &&
+      !(o.missingTx && o.missingTx.kind === 'openIntent') &&
+      o.action?.startsWith('approve'),
+  );
+}
+
+// [W13-1 / W13-2] Fail-closed on-chain escrow + pending-nonce verification before EVER clearing an openIntent record:
+//   1. Requires saved `expectedOrderId` from pre-send eth_call simulation.
+//   2. Reads `orders(expectedOrderId)` on the pinned origin bridge — if NOT NONE, adopts it (NEVER clears!).
+//   3. Compares `eth_getTransactionCount(account, 'pending')` vs `'latest'` — refuses if pending != latest or unreadable!
+async function verifyNoOpenOrderOnChain(order, epoch) {
+  if (!order || !order.from || !isNonZeroAddress(order.account)) {
+    return { ok: false, reason: 'Cannot verify transfer state. Check your wallet activity.' };
+  }
+  const expectedId = order.expectedOrderId;
+  if (!isBytes32(expectedId)) {
+    return { ok: false, reason: 'Cannot verify whether this transfer opened on-chain. Check your wallet activity or paste the tx hash.' };
+  }
+  const origBridge = ACTIVE_BRIDGES[order.from.chainId];
+  if (!isNonZeroAddress(origBridge)) {
+    return { ok: false, reason: 'Origin bridge is not pinned for on-chain verification.' };
+  }
+  const origRpcUrl = ACTIVE_READ_RPCS[order.from.chainId] || null;
+  const sig = AbortSignal.timeout(8000);
+  const callOriginRpc = async (method, params) => {
+    if (get().chainId === order.from.chainId && boundProvider && epoch === sessionEpoch) {
+      try {
+        return await walletRead({ method, params }, epoch);
+      } catch (e) {
+        if (!origRpcUrl) throw e;
+      }
+    }
+    if (!origRpcUrl) throw new Error('No origin RPC available.');
+    if (normalizeChainId(await jsonRpcRead(origRpcUrl, 'eth_chainId', [], sig)) !== order.from.chainId) {
+      throw new Error(`Unexpected ${order.from.name} network.`);
+    }
+    return jsonRpcRead(origRpcUrl, method, params, sig);
+  };
+
+  let origSnap;
+  try {
+    origSnap = await fetchOrderStatusOnChain({
+      orderId: expectedId,
+      originBridge: origBridge,
+      originRpcCall: ({ to: address, data }) => callOriginRpc('eth_call', [{ to: address, data }, 'latest']),
+    });
+  } catch {
+    return { ok: false, reason: 'Cannot reach the bridge RPC to verify whether the transfer opened. Keep tracking and retry.' };
+  }
+  if (!origSnap?.origin) {
+    return { ok: false, reason: 'Could not read bridge escrow state. Keep tracking and retry.' };
+  }
+  if (origSnap.origin.status !== 'NONE') {
+    return { ok: false, adopt: true, orderId: expectedId, origSnap };
+  }
+
+  let pendingHex;
+  let latestHex;
+  try {
+    pendingHex = await callOriginRpc('eth_getTransactionCount', [order.account, 'pending']);
+    latestHex = await callOriginRpc('eth_getTransactionCount', [order.account, 'latest']);
+  } catch {
+    return { ok: false, reason: 'Cannot verify pending wallet transactions right now. Check your wallet activity before clearing.' };
+  }
+  if (typeof pendingHex !== 'string' || typeof latestHex !== 'string' || !/^0x[0-9a-fA-F]+$/.test(pendingHex) || !/^0x[0-9a-fA-F]+$/.test(latestHex)) {
+    return { ok: false, reason: 'Wallet nonce check unavailable. Check your wallet activity before clearing.' };
+  }
+  if (BigInt(pendingHex) !== BigInt(latestHex)) {
+    return { ok: false, reason: 'Your wallet still has a pending transaction in flight. Wait for it to confirm or drop before clearing.' };
+  }
+  return { ok: true };
+}
+
+async function adoptVerifiedOrderOnTracker(order, orderId, origSnap, epoch) {
+  const destRpcUrl = order.to ? ACTIVE_READ_RPCS[order.to.chainId] : null;
+  let fullSnap = origSnap;
+  if (destRpcUrl && order.to && pinned(order.from, order.to)) {
+    try {
+      const sig = AbortSignal.timeout(8000);
+      fullSnap = await fetchOrderStatusOnChain({
+        orderId,
+        originBridge: ACTIVE_BRIDGES[order.from.chainId],
+        destBridge: ACTIVE_BRIDGES[order.to.chainId],
+        originRpcCall: ({ to: address, data }) => jsonRpcRead(ACTIVE_READ_RPCS[order.from.chainId], 'eth_call', [{ to: address, data }, 'latest'], sig),
+        destRpcCall: async ({ to: address, data }) => {
+          if (normalizeChainId(await jsonRpcRead(destRpcUrl, 'eth_chainId', [], sig)) !== order.to.chainId) {
+            throw new Error(`Unexpected ${order.to.name} network.`);
+          }
+          return jsonRpcRead(destRpcUrl, 'eth_call', [{ to: address, data }, 'latest'], sig);
+        },
+        fillDeadline: order.q.fillDeadline,
+      });
+    } catch {}
+  }
+  if (epoch !== sessionEpoch) return;
+  updateOrder({
+    orderId,
+    opened: true,
+    approved: true,
+    pendingHash: null,
+    missingTx: null,
+    recoveryStep: null,
+    promptOpen: false,
+    retry: false,
+    unverifiedRestore: false,
+    verifiedAt: Date.now(),
+    delivered: Boolean(fullSnap.dest?.filled || fullSnap.phase === 'SETTLED'),
+    terminal: Boolean(fullSnap.terminal),
+    ended: fullSnap.terminal ? Date.now() : null,
+    phase: fullSnap.phase,
+    snap: fullSnap,
+    issue: 'Found this transfer already on-chain — tracking automatically.',
+  }, { txPhase: fullSnap.terminal ? 'IDLE' : 'TRACKING' });
+  setScreen('tracker');
+  if (!fullSnap.terminal) startLiveOrderPolling(get().activeOrder, epoch);
 }
 
 async function readReceipt(txHash, target, epoch) {
@@ -1714,9 +1853,17 @@ async function walletStep(step, epoch, check, submitted, beforeSend = null) {
   }
   ensureSession(epoch);
   check(onChainNowSec);
-  // [W12-1] Persist write-ahead record BEFORE eth_sendTransaction opens the wallet popup so a reload
-  // during confirmation NEVER drops the in-flight request or offers a duplicate deposit quote!
-  if (typeof beforeSend === 'function') beforeSend(step);
+  const expectedOrderId = step.kind === 'openIntent' && isBytes32(result) ? result : null;
+  // [W12-1 / W13-4] Persist write-ahead record BEFORE eth_sendTransaction opens the wallet popup;
+  // if browser storage fails at write-ahead, STOP BEFORE sending so W12-1 is never voided!
+  if (typeof beforeSend === 'function') {
+    const saved = beforeSend(step, expectedOrderId);
+    if (saved === false) {
+      throw new WriteAheadStorageError(
+        'Browser storage is unavailable. Enable site storage so your transfer can be safely tracked before signing.',
+      );
+    }
+  }
   const sentAccount = get().account;
   const sentOrder = get().activeOrder ? { ...get().activeOrder } : null;
   const sentLocalId = sentOrder?.localId || null;
@@ -1725,6 +1872,32 @@ async function walletStep(step, epoch, check, submitted, beforeSend = null) {
     hash = await boundProvider.request({ method: 'eth_sendTransaction', params: [sendTx] });
   } catch (error) {
     if (isUserRejectionError(error)) {
+      // [W13-2] Even on 4001/ACTION_REJECTED for openIntent, verify on-chain escrow + pending nonce
+      // BEFORE clearing the write-ahead record so a "rejected-but-sent" wallet never allows double deposit!
+      if (step.kind === 'openIntent' && sentOrder) {
+        const checkRes = await verifyNoOpenOrderOnChain(sentOrder, epoch);
+        if (checkRes.adopt) {
+          const cur = get().activeOrder;
+          if (cur && same(cur.account, sentAccount) && (!sentLocalId || cur.localId === sentLocalId)) {
+            await adoptVerifiedOrderOnTracker(cur, checkRes.orderId, checkRes.origSnap, epoch);
+            const adoptedErr = new Error('Found this transfer already on-chain.');
+            adoptedErr.adoptedOnChain = true;
+            throw adoptedErr;
+          }
+          persistOrderForAccount(sentAccount, {
+            ...sentOrder,
+            orderId: checkRes.orderId,
+            opened: true,
+            missingTx: null,
+            promptOpen: false,
+            verifiedAt: Date.now(),
+          });
+          throw new UnknownSubmission(step, 'Transfer opened on-chain.');
+        }
+        if (!checkRes.ok) {
+          throw new UnknownSubmission(step, checkRes.reason);
+        }
+      }
       const cur = get().activeOrder;
       if (!cur || !same(cur.account, sentAccount)) {
         if (sentOrder && isNonZeroAddress(sentAccount) && step.kind === 'openIntent') {
@@ -1771,13 +1944,14 @@ function updateOrder(patch, tx = {}) {
   const order = { ...get().activeOrder, ...patch };
   if (order.terminal && !order.ended) order.ended = Date.now();
   state.setTxState({ activeOrder: order, ...tx });
-  persistOrders();
+  const saved = persistOrders();
   if (screen === 'tracker' && !pastReceipt) {
     renderTracker();
     $('activeCount').hidden = !openOrder();
     if ($('inspector')?.open) renderCalldata();
     if ($('activity').open) renderHistory();
   } else render();
+  return saved;
 }
 
 function startOrder(data) {
@@ -1850,9 +2024,12 @@ async function runBridgeExecution() {
             updateOrder({ [step.kind]: hash, pendingHash: hash, missingTx: null, promptOpen: false });
           },
           opening
-            ? s => {
-                updateOrder({ missingTx: s, recoveryStep: s, promptOpen: true });
-              }
+            ? (s, expectedId) => Boolean(updateOrder({
+                missingTx: s,
+                recoveryStep: s,
+                promptOpen: true,
+                ...(expectedId ? { expectedOrderId: expectedId } : {}),
+              }))
             : null,
         );
         ensureSession(epoch);
@@ -1889,6 +2066,7 @@ async function runBridgeExecution() {
     }
   } catch (error) {
     if (epoch !== sessionEpoch) return;
+    if (error?.adoptedOnChain) return;
     const order = get().activeOrder;
     logGuard(error.message, 'guard');
     if (error instanceof UnknownSubmission) {
@@ -1901,15 +2079,21 @@ async function runBridgeExecution() {
       return;
     }
     message = error instanceof TransactionReverted ? 'Transaction reverted. Review the transfer before retrying.'
-      : /paused|not currently enabled|exceeds the current on-chain/i.test(error?.message || '') ? error.message
+      : (error instanceof BridgePrecheckError || error instanceof WriteAheadStorageError) ? error.message
       : (!remaining(q) || q.fillDeadline - seconds() < MIN_OPEN_SEND_TIME_LEFT_SECS)
       ? `${order?.approved && reviewed.plan.steps.length > 1 ? 'Approval confirmed. ' : ''}The transfer hasn’t started. Review a new quote.`
       : pending ? 'Check the wallet transaction receipt before retrying.'
         : 'Transfer stopped before opening. Check your wallet and review again.';
     review = null;
-    // [W12-2] Stage-scoped tombstone: only clears up to the exact stage that failed!
+    // [W12-2 / W13-1] Stage-scoped tombstone: key confirmed reverted openIntent by its reverted tx hash so
+    // a replacement hash in another tab is NEVER deleted!
     const failedStage = isBytes32(order?.openIntent) && error instanceof TransactionReverted ? 2 : order?.action === 'openIntent' ? 1 : 0;
-    const clearedLocalId = order?.localId ? `${order.localId}@${failedStage}` : order?.orderId || null;
+    const clearedLocalId =
+      failedStage === 2 && isBytes32(order?.openIntent)
+        ? `${order.openIntent}@2`
+        : order?.localId
+          ? `${order.localId}@${failedStage}`
+          : order?.orderId || null;
     state.setTxState({ activeOrder: null, txPhase: 'IDLE', lastError: error.message });
     persistOrders(clearedLocalId);
     setScreen('compose');
@@ -1961,6 +2145,7 @@ function applySnapshot(snap) {
   updateOrder({
     snap, phase: snap.phase, terminal: Boolean(snap.terminal), delivered, refundPending: refunding,
     destHash, settleHash, reportedFill: snap.reportedFill, unverifiedRestore: false,
+    ...(snap.source === 'onchain' ? { verifiedAt: Date.now() } : {}),
     ended: snap.terminal ? (order.ended || Date.now()) : null,
     issue: '', retry: Boolean(refunding), action: null,
   }, { txPhase: snap.terminal ? 'IDLE' : 'TRACKING' });
@@ -2139,11 +2324,12 @@ function startLiveOrderPolling(order, epoch) {
     maxAttempts: 600, longWaitIntervalMs: 25_000, stopOnRefundable: false,
     fetchImpl: (url, init) => fetch(url, { ...init, signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]) }),
     onUpdate(snap) {
-      if (!current() || verifying || get().activeOrder.terminal) return;
+      const active = get().activeOrder;
+      if (!current() || verifying || (active.terminal && !active.unverifiedRestore)) return;
       if (snap.source === 'onchain') return applySnapshot(snap);
       const progress = ['PENDING', 'OPEN', 'FILLING'].includes(snap.phase);
       const beforeDeadline = seconds() <= q.fillDeadline;
-      if (beforeDeadline && (snap.status === 429 ||
+      if (!active.unverifiedRestore && beforeDeadline && (snap.status === 429 ||
           (snap.ok && progress && (snap.dest?.filled == null || snap.dest.filled === false)))) {
         return applySnapshot(snap);
       }
@@ -2158,14 +2344,14 @@ function startLiveOrderPolling(order, epoch) {
             dest: result.dest?.filled ? { ...result.dest, txHash: snap.dest?.txHash || snap.dest?.fillTxHash } : result.dest,
             origin: result.phase === 'SETTLED' ? { ...result.origin, settleTxHash: snap.origin?.settleTxHash } : result.origin,
           });
-          if (get().activeOrder.terminal) controller.abort();
+          if (get().activeOrder.terminal && !get().activeOrder.unverifiedRestore) controller.abort();
         })
         .catch(() => { if (current()) applySnapshot({ ok: false }); })
         .finally(() => { verifying = null; });
     },
   }).then(async () => {
     await verifying;
-    if (!current() || get().activeOrder.terminal) return;
+    if (!current() || (get().activeOrder.terminal && !get().activeOrder.unverifiedRestore)) return;
     updateOrder({ retry: true, issue: 'Tracking paused. Refresh status to check the latest on-chain state.' });
   }).catch(() => {
     if (current()) updateOrder({ retry: true, issue: 'Status unavailable. Refresh to keep tracking.' });
@@ -2209,26 +2395,69 @@ async function recoverTransaction() {
   if (epoch === sessionEpoch) return retryTracking(get().activeOrder);
 }
 
-// [W12-3] Explicit user-confirmed escape hatch when the user verified in their wallet that no tx was broadcast
-// (or an unmined sped-up tx never opened an intent), so the widget is never permanently locked.
-function dismissUnconfirmedRecovery() {
+// [W13-1 / W13-3] Verified dismiss:
+//   - For approval-only stuck drafts (zero escrow at risk): clears immediately with stage @0 tombstone.
+//   - For openIntent records: NEVER allowed when openIntent/pendingHash is set or promptOpen is true;
+//     requires live on-chain verification (`orders(expectedOrderId) === NONE` AND `pendingNonce === latestNonce`),
+//     automatically adopting the order if it already exists on-chain!
+async function dismissUnconfirmedRecovery() {
   const order = get().activeOrder;
   if (!order || executing || pastReceipt || order.simulated || order.terminal || order.orderId) return;
-  const stage = isBytes32(order.openIntent) ? 2 : 1;
-  const clearedToken = order.localId ? `${order.localId}@${stage}` : null;
-  state.setTxState({ activeOrder: null, txPhase: 'IDLE', openTxHash: null, approvalTxHash: null, lastError: null });
-  const merged = persistOrders(clearedToken);
-  if (merged?.activeOrder && !merged.activeOrder.terminal && same(merged.activeOrder.account, get().account)) {
-    const restored = deserializePersistedOrders(merged, { account: get().account, chains: ACTIVE_CHAINS, bridges: ACTIVE_BRIDGES });
-    if (restored.activeOrder) {
-      state.setTxState({ activeOrder: { ...restored.activeOrder, retry: !restored.activeOrder.orderId }, txPhase: 'TRACKING' });
-      render();
+  if (isApprovalOnlyOrder(order)) {
+    const clearedToken = order.localId ? `${order.localId}@0` : null;
+    state.setTxState({ activeOrder: null, txPhase: 'IDLE', openTxHash: null, approvalTxHash: null, lastError: null });
+    const merged = persistOrders(clearedToken);
+    if (merged?.activeOrder && !merged.activeOrder.terminal && same(merged.activeOrder.account, get().account)) {
+      const restored = deserializePersistedOrders(merged, { account: get().account, chains: ACTIVE_CHAINS, bridges: ACTIVE_BRIDGES });
+      if (restored.activeOrder) {
+        state.setTxState({ activeOrder: { ...restored.activeOrder, retry: !restored.activeOrder.orderId }, txPhase: 'TRACKING' });
+        render();
+        return;
+      }
+    }
+    message = 'Cleared stuck approval. Review a fresh quote when ready.';
+    setScreen('compose');
+    handleExpiry();
+    return;
+  }
+  if (order.promptOpen || isBytes32(order.openIntent) || isBytes32(order.pendingHash)) {
+    return note('recoveryError', 'A transaction hash or wallet prompt is active. Check the receipt or wait for it to finish.');
+  }
+  const epoch = sessionEpoch;
+  executing = true;
+  note('recoveryError');
+  render();
+  try {
+    const checkRes = await verifyNoOpenOrderOnChain(order, epoch);
+    if (epoch !== sessionEpoch) return;
+    if (checkRes.adopt) {
+      await adoptVerifiedOrderOnTracker(order, checkRes.orderId, checkRes.origSnap, epoch);
       return;
     }
+    if (!checkRes.ok) {
+      note('recoveryError', checkRes.reason);
+      return;
+    }
+    const clearedToken = order.localId ? `${order.localId}@1` : null;
+    state.setTxState({ activeOrder: null, txPhase: 'IDLE', openTxHash: null, approvalTxHash: null, lastError: null });
+    const merged = persistOrders(clearedToken);
+    if (merged?.activeOrder && !merged.activeOrder.terminal && same(merged.activeOrder.account, get().account)) {
+      const restored = deserializePersistedOrders(merged, { account: get().account, chains: ACTIVE_CHAINS, bridges: ACTIVE_BRIDGES });
+      if (restored.activeOrder) {
+        state.setTxState({ activeOrder: { ...restored.activeOrder, retry: !restored.activeOrder.orderId }, txPhase: 'TRACKING' });
+        render();
+        return;
+      }
+    }
+    message = 'Verified on-chain that no intent opened. Check your wallet before starting a new transfer.';
+    setScreen('compose');
+    handleExpiry();
+  } finally {
+    if (epoch === sessionEpoch) {
+      executing = false;
+      render();
+    }
   }
-  message = 'Cleared unconfirmed transfer. Check your wallet activity before starting a new transfer.';
-  setScreen('compose');
-  handleExpiry();
 }
 
 // A receipt timeout is not proof of failure. Only re-read the original hash.
@@ -2252,12 +2481,41 @@ async function retryTracking(order) {
       const receipt = await readReceipt(hash, approval ? order.pay.address : pin(order.from), epoch);
       ensureSession(epoch);
       if (get().activeOrder?.terminal) return;
-      if (!receipt) throw new Error('Still waiting for confirmation.');
+      if (!receipt) {
+        // [W13-3] If an approval tx was sped up or dropped, re-read on-chain allowance before staying stuck!
+        if (approval) {
+          try {
+            const curAllow = await readAllowance(order.q, epoch);
+            ensureSession(epoch);
+            if (curAllow >= order.q.originAmount) {
+              const clearedToken = order?.localId ? `${order.localId}@0` : null;
+              state.setTxState({ activeOrder: null, txPhase: 'IDLE', openTxHash: null, approvalTxHash: null });
+              const merged = persistOrders(clearedToken);
+              if (merged?.activeOrder && !merged.activeOrder.terminal && same(merged.activeOrder.account, get().account)) {
+                const synced = deserializePersistedOrders(merged, { account: get().account, chains: ACTIVE_CHAINS, bridges: ACTIVE_BRIDGES });
+                if (synced.activeOrder) {
+                  state.setTxState({ activeOrder: { ...synced.activeOrder, retry: !synced.activeOrder.orderId && !synced.activeOrder.missingTx }, txPhase: 'TRACKING', openTxHash: synced.activeOrder.openIntent || null });
+                  setScreen('tracker');
+                  return;
+                }
+              }
+              message = 'Approval confirmed. Review a fresh quote before opening.';
+              setScreen('compose');
+              return;
+            }
+          } catch {}
+        }
+        throw new Error('Still waiting for confirmation.');
+      }
       if (approval || (opening && !receiptSucceeded(receipt))) {
-        // [W12-2] Stage-scoped tombstone: clearing an approval-only draft (@0) NEVER deletes a live openIntent
-        // that another tab already sent for the same localId!
-        const clearedStage = approval ? 0 : 2;
-        const clearedToken = order?.localId ? `${order.localId}@${clearedStage}` : order?.orderId || null;
+        // [W12-2 / W13-1] Stage-scoped tombstone: approval clears @0; reverted openIntent clears its exact tx hash @2!
+        const clearedToken = approval
+          ? (order?.localId ? `${order.localId}@0` : null)
+          : isBytes32(hash)
+            ? `${hash}@2`
+            : order?.localId
+              ? `${order.localId}@2`
+              : null;
         state.setTxState({ activeOrder: null, txPhase: 'IDLE', openTxHash: null, approvalTxHash: null });
         const merged = persistOrders(clearedToken);
         if (merged?.activeOrder && !merged.activeOrder.terminal && same(merged.activeOrder.account, get().account)) {
@@ -2479,6 +2737,7 @@ function showIntentId(orderId) {
 }
 
 function orderLabel(o) {
+  if (o.unverifiedRestore && !o.simulated) return 'Unverified — checking on-chain';
   if (o.missingTx && !o.promptOpen && !o.terminal) return 'Check wallet history';
   if (o.phase === 'REFUNDED') return 'Refund complete';
   if (o.refundPending) return 'Refund submitted';
@@ -2536,21 +2795,33 @@ function renderTracker() {
     returned ? 'Returned to sender' : filled && !settled && !refundFlow ? 'Funds delivered. No action needed.' : 'On ' + from.name,
     from, o.refundHash || o.settleHash);
   const info = o.simulated ? (refundFlow ? '' : 'Simulated transfer. No real funds moved.')
+    : o.unverifiedRestore ? 'Saved status unverified. Checking the bridge directly on-chain.'
     : o.reportedFill ? 'Solver reported a fill. Waiting for on-chain confirmation.'
     : o.snap?.source === 'onchain' ? terminal ? 'Confirmed on-chain.' : 'Checking the bridge directly on-chain.'
     : o.pendingHash ? 'Waiting for network confirmation.'
     : !o.opened ? 'Confirm the request in your wallet.' : '';
   $('trackerSub').classList.toggle('neutral', !o.issue && !(storageWarning && !terminal && !o.simulated));
+  const approvalStuck = Boolean(isApprovalOnlyOrder(o) && o.retry);
   const missingRecovery = Boolean(o.missingTx && !o.promptOpen);
   const spedUpRecovery = Boolean(!o.orderId && o.retry && (o.recoveryStep || o.openIntent));
-  const recovering = !reviewerMode && !terminal && !pastReceipt && !executing && (missingRecovery || spedUpRecovery);
+  const recovering = !reviewerMode && !terminal && !pastReceipt && !executing && (missingRecovery || spedUpRecovery || approvalStuck);
+  // [W13-1 / W13-3] NEVER show #dismissRecoveryBtn when openIntent or pendingHash is set (except approval-only stuck drafts)
+  // or while promptOpen is true!
+  const canDismiss =
+    recovering &&
+    !o.orderId &&
+    (approvalStuck || (missingRecovery && !isBytes32(o.openIntent) && !isBytes32(o.pendingHash)));
   if (!reviewerMode) {
     $('txRecovery').hidden = !recovering;
-    $('recoverBtn').disabled = $('recoveryHash').disabled = executing;
+    const hasHashInput = Boolean(missingRecovery || spedUpRecovery);
+    $('recoverBtn').hidden = !hasHashInput;
+    $('recoveryHash').hidden = !hasHashInput;
+    $('recoverBtn').disabled = $('recoveryHash').disabled = executing || !hasHashInput;
     const dismissBtn = $('dismissRecoveryBtn');
     if (dismissBtn) {
-      dismissBtn.hidden = !recovering || Boolean(o.orderId);
+      dismissBtn.hidden = !canDismiss;
       dismissBtn.disabled = executing;
+      setText('dismissRecoveryBtn', approvalStuck ? 'Clear stuck approval' : 'Verify on-chain & clear transfer');
     }
   }
   const storageNote = storageWarning && !terminal && !o.simulated
@@ -2582,11 +2853,15 @@ function renderTracker() {
           : 'Refund ' + amountText(q.originAmount, pay);
     $('refundBtn').disabled = !eligible || wrongAccountForRefund || executing || switchingNetwork;
   }
-  $('finishBtn').hidden = !terminal && !o.retry && !o.issue && !refundFlow && !o.opened;
+  const verifiedTerminal = Boolean(terminal && !o.unverifiedRestore);
+  $('finishBtn').hidden = !verifiedTerminal && !o.retry && !o.issue && !refundFlow && !o.opened;
   $('finishBtn').disabled = executing;
-  if ((missingRecovery && recovering) || (executing && !o.terminal)) $('finishBtn').hidden = true;
+  if ((missingRecovery && recovering) || (executing && !verifiedTerminal)) $('finishBtn').hidden = true;
   const next = draftEdited ? 'Return to draft' : 'New transfer';
-  setText('finishBtn', o.retry && !pastReceipt ? 'Refresh status' : terminal && !pastReceipt ? next : 'Back to Fely');
+  setText('finishBtn', o.retry && !pastReceipt ? 'Refresh status' : verifiedTerminal && !pastReceipt ? next : 'Back to Fely');
+  if (get().activeOrder) {
+    setMainAction(get().activeOrder.terminal && !get().activeOrder.unverifiedRestore ? 'View receipt' : 'View active transfer', 'track', 'history');
+  }
   renderElapsed();
 }
 
@@ -2597,7 +2872,7 @@ function finish() {
     return retryTracking(order);
   }
   if (pastReceipt && order) return setScreen('tracker');
-  if (!pastReceipt && order?.terminal) {
+  if (!pastReceipt && order?.terminal && !order.unverifiedRestore) {
     history = [order, ...history].slice(0, 25);
     state.setTxState({ activeOrder: null, approvalTxHash: null, openTxHash: null, txPhase: 'IDLE' });
     persistOrders();
@@ -2634,8 +2909,10 @@ function populateLookupOrigins() {
   }
 }
 
-function canAdoptLookup(active, from, origSnap) {
+function canAdoptLookup(active, rawId, from, origSnap) {
   if (!active || active.terminal || active.simulated || active.orderId || !origSnap?.origin) return false;
+  // [W13-7] Bind adoption strictly to the exact simulated expectedOrderId — NEVER adopt a twin/different orderId!
+  if (!isBytes32(active.expectedOrderId) || !same(rawId, active.expectedOrderId)) return false;
   const o = origSnap.origin;
   return (
     active.from?.chainId === from.chainId &&
@@ -2706,7 +2983,7 @@ async function lookupOrderById() {
     // [W12-3 / W12-6] Re-check activeOrder after async RPC read: if a live transfer exists, only adopt if on-chain fields match!
     const liveNow = get().activeOrder;
     const adopting = Boolean(liveNow && !liveNow.terminal && !liveNow.simulated);
-    if (adopting && !canAdoptLookup(liveNow, from, origSnap)) {
+    if (adopting && !canAdoptLookup(liveNow, rawId, from, origSnap)) {
       return note('lookupOrderError', 'Finish or track your active transfer first before looking up another intent.');
     }
     const to = Object.values(ACTIVE_CHAINS).find(c => c.eid === Number(origSnap.origin.destEid));
@@ -2750,7 +3027,7 @@ async function lookupOrderById() {
     if (epoch !== sessionEpoch || seq !== lookupSeq || executing) return;
     const latestActive = get().activeOrder;
     const adoptingNow = Boolean(latestActive && !latestActive.terminal && !latestActive.simulated);
-    if (adoptingNow && !canAdoptLookup(latestActive, from, origSnap)) {
+    if (adoptingNow && !canAdoptLookup(latestActive, rawId, from, origSnap)) {
       return note('lookupOrderError', 'Finish or track your active transfer first before looking up another intent.');
     }
 
@@ -2766,6 +3043,7 @@ async function lookupOrderById() {
           promptOpen: false,
           retry: false,
           unverifiedRestore: false,
+          verifiedAt: Date.now(),
           delivered: Boolean(fullSnap.dest?.filled || fullSnap.phase === 'SETTLED'),
           terminal: Boolean(fullSnap.terminal),
           ended: fullSnap.terminal ? Date.now() : null,

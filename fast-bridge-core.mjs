@@ -2796,13 +2796,16 @@ function serializeSingleOrder(o) {
     originBridge: q.originBridge || null,
     destBridge: q.destBridge || null,
     orderId: optHash(o.orderId),
+    expectedOrderId: optHash(o.expectedOrderId),
     started: Number(o.started || Date.now()),
     ended: o.ended ? Number(o.ended) : null,
     openedAtSec: o.openedAtSec != null ? Number(o.openedAtSec) : null,
+    verifiedAt: typeof o.verifiedAt === 'number' && Number.isFinite(o.verifiedAt) && o.verifiedAt > 0 ? Math.floor(o.verifiedAt) : null,
     approved: Boolean(o.approved),
     opened: Boolean(o.opened),
     delivered: Boolean(o.delivered),
     terminal: Boolean(o.terminal),
+    promptOpen: Boolean(o.promptOpen),
     phase: o.phase ? String(o.phase) : null,
     reportedFill: Boolean(o.reportedFill),
     refundPending: Boolean(o.refundPending),
@@ -3023,13 +3026,16 @@ function hydrateSingleOrder(raw, { account, chains, bridges }) {
     receive,
     simulated: false,
     orderId,
+    expectedOrderId: optHash(raw.expectedOrderId),
     started: Number(raw.started || Date.now()),
     ended: raw.ended ? Number(raw.ended) : null,
     openedAtSec: raw.openedAtSec != null ? Number(raw.openedAtSec) : null,
+    verifiedAt: typeof raw.verifiedAt === 'number' && Number.isFinite(raw.verifiedAt) && raw.verifiedAt > 0 ? Math.floor(raw.verifiedAt) : null,
     approved: Boolean(raw.approved),
     opened: Boolean(raw.opened || orderId),
     delivered: Boolean(raw.delivered),
     terminal: Boolean(raw.terminal),
+    promptOpen: Boolean(raw.promptOpen),
     phase: raw.phase ? String(raw.phase) : null,
     reportedFill: Boolean(raw.reportedFill),
     refundPending: Boolean(raw.refundPending),
@@ -3098,6 +3104,10 @@ function orderProgressRank(o) {
 function pickRicherOrder(a, b) {
   if (!a) return b || null;
   if (!b) return a;
+  // [W13-5] A fresher ground-truth on-chain verification (`verifiedAt`) ALWAYS overrides stale or tampered persisted flags!
+  const va = typeof a.verifiedAt === 'number' && Number.isFinite(a.verifiedAt) ? a.verifiedAt : 0;
+  const vb = typeof b.verifiedAt === 'number' && Number.isFinite(b.verifiedAt) ? b.verifiedAt : 0;
+  if (va !== vb) return vb > va ? b : a;
   const ra = orderProgressRank(a);
   const rb = orderProgressRank(b);
   if (rb !== ra) return rb > ra ? b : a;
@@ -3109,19 +3119,19 @@ function pickRicherOrder(a, b) {
 }
 
 /**
- * [W-1 / W12-5] Match two persisted orders representing the same logical transfer across lifecycle
- * upgrades (localId -> openIntent tx hash -> canonical orderId), preventing phantom history duplicates!
+ * [W-1 / W12-5 / W13-7] Match two persisted orders representing the same logical transfer across lifecycle
+ * upgrades (localId -> openIntent tx hash -> canonical orderId), while NEVER merging two distinct on-chain orderIds!
  */
 function sameOrderIdentity(a, b) {
   if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
-  if (typeof a.orderId === 'string' && isBytes32(a.orderId) && typeof b.orderId === 'string' && isBytes32(b.orderId)) {
-    if (a.orderId.toLowerCase() === b.orderId.toLowerCase()) return true;
-  }
-  if (typeof a.openIntent === 'string' && isBytes32(a.openIntent) && typeof b.openIntent === 'string' && isBytes32(b.openIntent)) {
-    if (a.openIntent.toLowerCase() === b.openIntent.toLowerCase()) return true;
-  }
+  const aOid = typeof a.orderId === 'string' && isBytes32(a.orderId) ? a.orderId.toLowerCase() : null;
+  const bOid = typeof b.orderId === 'string' && isBytes32(b.orderId) ? b.orderId.toLowerCase() : null;
+  if (aOid && bOid) return aOid === bOid;
+  const aTx = typeof a.openIntent === 'string' && isBytes32(a.openIntent) ? a.openIntent.toLowerCase() : null;
+  const bTx = typeof b.openIntent === 'string' && isBytes32(b.openIntent) ? b.openIntent.toLowerCase() : null;
+  if (aTx && bTx) return aTx === bTx;
   if (typeof a.localId === 'string' && a.localId.length > 0 && typeof b.localId === 'string' && b.localId.length > 0) {
-    if (a.localId.toLowerCase() === b.localId.toLowerCase()) return true;
+    return a.localId.toLowerCase() === b.localId.toLowerCase();
   }
   return false;
 }
