@@ -19,6 +19,7 @@ export const MAX_FILL_WINDOW_SECS = 86_400; // 24 hours (contract hard cap)
 export const MIN_REFUND_DELAY_SECS = 7_200; // 2 hours (contract floor)
 export const MAX_REFUND_DELAY_SECS = 86_400; // 24 hours (contract hard cap)
 export const MIN_FILL_TIME_LEFT_SECS = 45; // solver refusal floor
+export const MIN_OPEN_SEND_TIME_LEFT_SECS = 120; // [W-5] client send floor (75s buffer above solver 45s refusal)
 
 // Tighter client safety defaults (defense-in-depth against malicious quote APIs locking user funds;
 // aligned with solver & enclave 1500s [F-3] max fill window)
@@ -225,12 +226,117 @@ const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 // ------------------------------------------------------------------ validation & formatting helpers
 
+// Pure zero-dependency FIPS-202 Keccak-256 (Ethereum 0x01 domain padding) for EIP-55 address checksums ([W-3]).
+const KECCAK_RC = [
+  0x0000000000000001n, 0x0000000000008082n, 0x800000000000808an, 0x8000000080008000n,
+  0x000000000000808bn, 0x0000000080000001n, 0x8000000080008081n, 0x8000000000008009n,
+  0x000000000000008an, 0x0000000000000088n, 0x0000000080008009n, 0x000000008000000an,
+  0x000000008000808bn, 0x800000000000008bn, 0x8000000000008089n, 0x8000000000008003n,
+  0x8000000000008002n, 0x8000000000000080n, 0x000000000000800an, 0x800000008000000an,
+  0x8000000080008081n, 0x8000000000008080n, 0x0000000080000001n, 0x8000000080008008n,
+];
+const KECCAK_ROTC = [1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44];
+const KECCAK_PILN = [10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1];
+const MASK64 = 0xffff_ffff_ffff_ffffn;
+
+function rotl64(x, n) {
+  const s = BigInt(n);
+  return ((x << s) | (x >> (64n - s))) & MASK64;
+}
+
+function keccakF1600(st) {
+  const bc = new Array(5);
+  for (let r = 0; r < 24; r++) {
+    for (let i = 0; i < 5; i++) bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
+    for (let i = 0; i < 5; i++) {
+      const t = bc[(i + 4) % 5] ^ rotl64(bc[(i + 1) % 5], 1);
+      for (let j = 0; j < 25; j += 5) st[j + i] ^= t;
+    }
+    let t = st[1];
+    for (let i = 0; i < 24; i++) {
+      const j = KECCAK_PILN[i];
+      bc[0] = st[j];
+      st[j] = rotl64(t, KECCAK_ROTC[i]);
+      t = bc[0];
+    }
+    for (let j = 0; j < 25; j += 5) {
+      for (let i = 0; i < 5; i++) bc[i] = st[j + i];
+      for (let i = 0; i < 5; i++) st[j + i] ^= (~bc[(i + 1) % 5] & MASK64) & bc[(i + 2) % 5];
+    }
+    st[0] ^= KECCAK_RC[r];
+  }
+}
+
+function keccak256AsciiHex(str) {
+  const rate = 136;
+  const st = new Array(25).fill(0n);
+  const bytes = new Uint8Array(str.length);
+  for (let i = 0; i < str.length; i++) bytes[i] = str.charCodeAt(i) & 0xff;
+  let offset = 0;
+  const absorbBlock = (blk) => {
+    for (let i = 0; i < rate; i += 8) {
+      let lane = 0n;
+      for (let b = 0; b < 8; b++) lane |= BigInt(blk[i + b]) << BigInt(b * 8);
+      st[i >> 3] ^= lane;
+    }
+    keccakF1600(st);
+  };
+  while (bytes.length - offset >= rate) {
+    absorbBlock(bytes.subarray(offset, offset + rate));
+    offset += rate;
+  }
+  const rem = bytes.length - offset;
+  const pad = new Uint8Array(rate);
+  pad.set(bytes.subarray(offset));
+  pad[rem] = 0x01;
+  pad[rate - 1] |= 0x80;
+  absorbBlock(pad);
+  let out = '';
+  for (let i = 0; i < 4; i++) {
+    let lane = st[i];
+    for (let b = 0; b < 8; b++) {
+      out += Number((lane >> BigInt(b * 8)) & 0xffn).toString(16).padStart(2, '0');
+    }
+  }
+  return out;
+}
+
 export function isAddress(value) {
   return typeof value === 'string' && ADDR_RE.test(value);
 }
 
 export function isNonZeroAddress(value) {
   return isAddress(value) && value.toLowerCase() !== ZERO_ADDRESS;
+}
+
+/**
+ * [W-3] Compute canonical EIP-55 mixed-case checksum address (zero dependencies).
+ */
+export function toChecksumAddress(value) {
+  if (!isAddress(value)) throw new TypeError('invalid EVM address');
+  const lower = value.slice(2).toLowerCase();
+  const hash = keccak256AsciiHex(lower);
+  let out = '0x';
+  for (let i = 0; i < 40; i++) {
+    const ch = lower[i];
+    out += ch >= 'a' && ch <= 'f' && parseInt(hash[i], 16) >= 8 ? ch.toUpperCase() : ch;
+  }
+  return out;
+}
+
+/**
+ * [W-3] Validate EIP-55 checksum: accepts all-lowercase, all-uppercase, or valid EIP-55 mixed-case;
+ * rejects corrupted mixed-case typos.
+ */
+export function isValidChecksumAddress(value) {
+  if (!isAddress(value)) return false;
+  const body = value.slice(2);
+  if (body === body.toLowerCase() || body === body.toUpperCase()) return true;
+  return value === toChecksumAddress(value);
+}
+
+export function isValidRecipientAddress(value) {
+  return isNonZeroAddress(value) && isValidChecksumAddress(value);
 }
 
 export function isBytes32(value) {
@@ -985,6 +1091,7 @@ function checkQuoteDeadlines({
   fillDeadline,
   refundAfter,
   nowSec,
+  minFillTimeLeftSecs = MIN_FILL_TIME_LEFT_SECS,
   maxClientFillWindowSecs = DEFAULT_MAX_CLIENT_FILL_WINDOW_SECS,
   maxClientRefundDelaySecs = DEFAULT_MAX_CLIENT_REFUND_DELAY_SECS,
 }) {
@@ -1005,16 +1112,20 @@ function checkQuoteDeadlines({
     };
   }
 
+  const minFillLeft = Math.max(
+    MIN_FILL_TIME_LEFT_SECS,
+    Math.floor(Number(minFillTimeLeftSecs) || MIN_FILL_TIME_LEFT_SECS),
+  );
   const maxFillWin = Math.min(
     MAX_FILL_WINDOW_SECS,
-    Math.max(MIN_FILL_TIME_LEFT_SECS, Math.floor(Number(maxClientFillWindowSecs) || DEFAULT_MAX_CLIENT_FILL_WINDOW_SECS)),
+    Math.max(minFillLeft, Math.floor(Number(maxClientFillWindowSecs) || DEFAULT_MAX_CLIENT_FILL_WINDOW_SECS)),
   );
   const maxRefDelay = Math.min(
     MAX_REFUND_DELAY_SECS,
     Math.max(MIN_REFUND_DELAY_SECS, Math.floor(Number(maxClientRefundDelaySecs) || DEFAULT_MAX_CLIENT_REFUND_DELAY_SECS)),
   );
 
-  if (dl - nowSec < MIN_FILL_TIME_LEFT_SECS) {
+  if (dl - nowSec < minFillLeft) {
     return {
       ok: false,
       reason: 'fill_deadline_too_close',
@@ -1190,6 +1301,7 @@ export async function fetchIntentQuote(
     flareProvider = null,
     allowUnverifiedRouterFloor = false,
     maxRouterValueDeviationBps = 500n,
+    minFillTimeLeftSecs = MIN_FILL_TIME_LEFT_SECS,
     maxClientFillWindowSecs = DEFAULT_MAX_CLIENT_FILL_WINDOW_SECS,
     maxClientRefundDelaySecs = DEFAULT_MAX_CLIENT_REFUND_DELAY_SECS,
   } = {},
@@ -1458,6 +1570,7 @@ export function validateQuoteForSend(
     destDecimals = null,
     allowUnverifiedRouterFloor = false,
     maxRouterValueDeviationBps = 500n,
+    minFillTimeLeftSecs = MIN_FILL_TIME_LEFT_SECS,
     maxClientFillWindowSecs = DEFAULT_MAX_CLIENT_FILL_WINDOW_SECS,
     maxClientRefundDelaySecs = DEFAULT_MAX_CLIENT_REFUND_DELAY_SECS,
   } = {},
@@ -1512,6 +1625,13 @@ export function validateQuoteForSend(
       ok: false,
       reason: 'missing_recipient',
       message: 'A valid non-zero destination recipient address is required.',
+    };
+  }
+  if (!isValidChecksumAddress(effectiveRecipient)) {
+    return {
+      ok: false,
+      reason: 'invalid_recipient_checksum',
+      message: 'Destination recipient address has an invalid EIP-55 checksum.',
     };
   }
 
@@ -1681,12 +1801,13 @@ export function validateQuoteForSend(
     }
   }
 
-  // [W-H1] Strictly require & bound fillDeadline and refundAfter (never skip when null/omitted)
+  // [W-H1 + W-5] Strictly require & bound fillDeadline and refundAfter (never skip when null/omitted)
   const nowSec = Math.floor(now / 1000);
   const dlCheck = checkQuoteDeadlines({
     fillDeadline: quote.fillDeadline,
     refundAfter: quote.refundAfter,
     nowSec,
+    minFillTimeLeftSecs,
     maxClientFillWindowSecs,
     maxClientRefundDelaySecs,
   });
@@ -1728,6 +1849,7 @@ export function buildBridgeTxPlan({
   maxSlippageBps = DEFAULT_MAX_SLIPPAGE_BPS,
   maxDirectCostBps = DEFAULT_MAX_DIRECT_COST_BPS,
   maxFixedFeeUsd6 = DEFAULT_MAX_FIXED_FEE_USD6,
+  minFillTimeLeftSecs = MIN_FILL_TIME_LEFT_SECS,
   maxClientFillWindowSecs = DEFAULT_MAX_CLIENT_FILL_WINDOW_SECS,
   maxClientRefundDelaySecs = DEFAULT_MAX_CLIENT_REFUND_DELAY_SECS,
 }) {
@@ -1755,6 +1877,7 @@ export function buildBridgeTxPlan({
     maxSlippageBps,
     maxDirectCostBps,
     maxFixedFeeUsd6,
+    minFillTimeLeftSecs,
     maxClientFillWindowSecs,
     maxClientRefundDelaySecs,
   });
@@ -1774,6 +1897,8 @@ export function buildBridgeTxPlan({
     nonce: orderNonce,
   });
 
+  const originCid = Number(quote.originChainId);
+  const originChainHex = '0x' + originCid.toString(16);
   const steps = [];
   const allowance = toBigIntStrict(currentAllowance ?? 0n, 'currentAllowance');
   if (allowance < orderData.originAmount) {
@@ -1782,6 +1907,8 @@ export function buildBridgeTxPlan({
         Object.freeze({
           kind: 'approve_reset',
           label: 'Reset USDT allowance to 0',
+          chainId: originCid,
+          chainHex: originChainHex,
           to: orderData.originToken,
           data: encodeApprove(originBridge, 0n, { allowZero: true }),
           value: '0x0',
@@ -1792,6 +1919,8 @@ export function buildBridgeTxPlan({
       Object.freeze({
         kind: 'approve',
         label: 'Approve exact deposit amount',
+        chainId: originCid,
+        chainHex: originChainHex,
         to: orderData.originToken,
         data: encodeApprove(originBridge, orderData.originAmount, {
           expectedAmount: orderData.originAmount,
@@ -1805,6 +1934,8 @@ export function buildBridgeTxPlan({
     Object.freeze({
       kind: 'openIntent',
       label: 'Open fast bridge intent',
+      chainId: originCid,
+      chainHex: originChainHex,
       to: originBridge,
       data: encodeOpenIntent(quote.fillDeadline, orderData, {
         originBridge,
@@ -1825,7 +1956,7 @@ export function buildBridgeTxPlan({
 }
 
 /**
- * [W-H3] Build a 1-click trustless refund transaction for an expired, unfilled intent.
+ * [W-H3 + W-2] Build a 1-click trustless refund transaction for an expired, unfilled intent.
  * Requires matching `currentChainId === originChainId` so users never sign refund() on the wrong chain.
  */
 export function buildRefundTx({ originBridge, orderId, originChainId, currentChainId }) {
@@ -1844,6 +1975,7 @@ export function buildRefundTx({ originBridge, orderId, originChainId, currentCha
   return Object.freeze({
     kind: 'refund',
     chainId: origCid,
+    chainHex: '0x' + origCid.toString(16),
     to: originBridge,
     data: encodeRefund(orderId),
     value: '0x0',
@@ -1885,6 +2017,7 @@ export function createBridgeState(initial = {}) {
     recipientInputText: '',
     recipientOverride: null,
     recipientInvalid: false,
+    recipientBadChecksum: false,
     quote: null,
     quoteError: null,
     quoteSeq: 0,
@@ -1967,21 +2100,25 @@ export function createBridgeState(initial = {}) {
           recipientInputText: '',
           recipientOverride: null,
           recipientInvalid: false,
+          recipientBadChecksum: false,
           lastError: null,
         });
       }
-      if (isNonZeroAddress(trimmed)) {
+      if (isValidRecipientAddress(trimmed)) {
         return commit({
           recipientInputText: trimmed,
           recipientOverride: trimmed,
           recipientInvalid: false,
+          recipientBadChecksum: false,
           lastError: null,
         });
       }
+      const badChecksum = isNonZeroAddress(trimmed) && !isValidChecksumAddress(trimmed);
       return commit({
         recipientInputText: text,
         recipientOverride: null,
         recipientInvalid: true,
+        recipientBadChecksum: badChecksum,
       });
     },
 
@@ -1991,17 +2128,23 @@ export function createBridgeState(initial = {}) {
           recipientInputText: '',
           recipientOverride: null,
           recipientInvalid: false,
+          recipientBadChecksum: false,
           lastError: null,
         });
       }
       const trimmed = String(addr).trim();
-      if (!isNonZeroAddress(trimmed)) {
-        throw new TypeError('recipientOverride: invalid non-zero address');
+      if (!isValidRecipientAddress(trimmed)) {
+        throw new TypeError(
+          isNonZeroAddress(trimmed)
+            ? 'recipientOverride: invalid EIP-55 checksum'
+            : 'recipientOverride: invalid non-zero address',
+        );
       }
       return commit({
         recipientInputText: trimmed,
         recipientOverride: trimmed,
         recipientInvalid: false,
+        recipientBadChecksum: false,
         lastError: null,
       });
     },
@@ -2107,6 +2250,7 @@ export function createBridgeState(initial = {}) {
         recipientInputText: '',
         recipientOverride: null,
         recipientInvalid: false,
+        recipientBadChecksum: false,
         quote: null,
         quoteError: null,
         quoteSeq: state.quoteSeq + 1,
@@ -2589,4 +2733,281 @@ export async function pollOrderStatus(
   return last
     ? Object.freeze({ ...last, timedOut: true })
     : { ok: false, reason: 'poll_timeout', timedOut: true };
+}
+
+// ------------------------------------------------------------------ [W-1] account-scoped live order persistence
+
+const HEX_DATA_RE = /^0x[0-9a-fA-F]*$/;
+
+function serializeSingleOrder(o) {
+  if (!o || typeof o !== 'object' || o.simulated || o.example) return null;
+  // Persist only orders that were actually submitted, opened, or awaiting recovery/refund
+  if (!o.opened && !o.orderId && !o.pendingHash && !o.missingTx && !o.refundPending && !o.terminal) return null;
+  if (!o.q || !o.from || !o.to || !o.pay || !o.receive || !isNonZeroAddress(o.account)) return null;
+  const q = o.q;
+  const optHash = (h) => (isBytes32(h) ? h : null);
+  const missingTx =
+    o.missingTx && isNonZeroAddress(o.missingTx.to) && HEX_DATA_RE.test(String(o.missingTx.data || ''))
+      ? {
+          kind: String(o.missingTx.kind || ''),
+          chainId: Number(o.missingTx.chainId || o.from.chainId),
+          chainHex: String(o.missingTx.chainHex || o.from.chainHex || '0x' + Number(o.from.chainId).toString(16)),
+          to: o.missingTx.to,
+          data: o.missingTx.data,
+          value: String(o.missingTx.value ?? '0x0'),
+        }
+      : null;
+
+  return {
+    v: 1,
+    account: o.account,
+    recipient: isNonZeroAddress(o.recipient) ? o.recipient : o.account,
+    originChainId: Number(o.from.chainId),
+    destChainId: Number(o.to.chainId),
+    originToken: o.pay.address,
+    destToken: o.receive.address,
+    originBridge: q.originBridge || null,
+    destBridge: q.destBridge || null,
+    orderId: optHash(o.orderId),
+    started: Number(o.started || Date.now()),
+    ended: o.ended ? Number(o.ended) : null,
+    openedAtSec: o.openedAtSec != null ? Number(o.openedAtSec) : null,
+    approved: Boolean(o.approved),
+    opened: Boolean(o.opened),
+    delivered: Boolean(o.delivered),
+    terminal: Boolean(o.terminal),
+    phase: o.phase ? String(o.phase) : null,
+    reportedFill: Boolean(o.reportedFill),
+    refundPending: Boolean(o.refundPending),
+    action: o.action ? String(o.action) : null,
+    approve: optHash(o.approve),
+    approve_reset: optHash(o.approve_reset),
+    openIntent: optHash(o.openIntent),
+    destHash: optHash(o.destHash),
+    settleHash: optHash(o.settleHash),
+    refundHash: optHash(o.refundHash),
+    pendingHash: optHash(o.pendingHash),
+    missingTx,
+    q: {
+      mode: q.mode === 'router' ? 'router' : 'direct',
+      originChainId: Number(q.originChainId),
+      destChainId: Number(q.destChainId),
+      originEid: Number(q.originEid),
+      destEid: Number(q.destEid),
+      originBridge: q.originBridge || null,
+      destBridge: q.destBridge || null,
+      originToken: q.originToken || o.pay.address,
+      destToken: q.destToken || o.receive.address,
+      originAmount: BigInt(q.originAmount).toString(),
+      stableOut: BigInt(q.stableOut ?? q.minDestAmount).toString(),
+      quotedDestAmount: BigInt(q.quotedDestAmount ?? q.minDestAmount).toString(),
+      minDestAmount: BigInt(q.minDestAmount).toString(),
+      fixedFee: BigInt(q.fixedFee ?? 0n).toString(),
+      protocolFee: BigInt(q.protocolFee ?? 0n).toString(),
+      solverNet: BigInt(q.solverNet ?? 0n).toString(),
+      spreadBps: Number(q.spreadBps || 0),
+      skewBps: Number(q.skewBps || 0),
+      effectiveBps: Number(q.effectiveBps || 0),
+      fillDeadline: Number(q.fillDeadline),
+      refundAfter: Number(q.refundAfter),
+      estimatedFillSecs: Number(q.estimatedFillSecs || 5),
+    },
+    snap: o.snap && typeof o.snap === 'object'
+      ? {
+          ok: Boolean(o.snap.ok),
+          source: o.snap.source ? String(o.snap.source) : 'persisted',
+          orderId: optHash(o.snap.orderId) || optHash(o.orderId),
+          phase: o.snap.phase ? String(o.snap.phase) : null,
+          label: o.snap.label ? String(o.snap.label) : null,
+          terminal: Boolean(o.snap.terminal),
+          refundable: Boolean(o.snap.refundable),
+          origin: o.snap.origin
+            ? {
+                status: String(o.snap.origin.status || 'OPEN'),
+                originAmount: String(o.snap.origin.originAmount ?? q.originAmount),
+                sender: o.snap.origin.sender || o.account,
+                originToken: o.snap.origin.originToken || o.pay.address,
+                destEid: Number(o.snap.origin.destEid ?? q.destEid),
+                refundAfter: Number(o.snap.origin.refundAfter ?? q.refundAfter),
+              }
+            : null,
+          dest: o.snap.dest
+            ? {
+                filled: Boolean(o.snap.dest.filled),
+                filledAt: Number(o.snap.dest.filledAt || 0),
+                txHash: optHash(o.snap.dest.txHash || o.snap.dest.fillTxHash),
+              }
+            : null,
+        }
+      : null,
+  };
+}
+
+/**
+ * [W-1] Serialize live non-simulated active order & recent history into a bounded JSON-safe payload.
+ */
+export function serializePersistedOrders({ activeOrder = null, history = [] } = {}) {
+  const act = serializeSingleOrder(activeOrder);
+  const hist = [];
+  const seenIds = new Set(act?.orderId ? [act.orderId.toLowerCase()] : []);
+  for (const item of Array.isArray(history) ? history : []) {
+    if (hist.length >= 25) break;
+    const ser = serializeSingleOrder(item);
+    if (!ser) continue;
+    const key = ser.orderId ? ser.orderId.toLowerCase() : null;
+    if (key && seenIds.has(key)) continue;
+    if (key) seenIds.add(key);
+    hist.push(ser);
+  }
+  return { v: 1, activeOrder: act, history: hist };
+}
+
+function hydrateSingleOrder(raw, { account, chains, bridges }) {
+  if (!raw || typeof raw !== 'object' || !isNonZeroAddress(account)) return null;
+  if (!isNonZeroAddress(raw.account) || raw.account.toLowerCase() !== account.toLowerCase()) return null;
+  const chainList = Object.values(chains || {});
+  const from = chainList.find((c) => c.chainId === Number(raw.originChainId));
+  const to = chainList.find((c) => c.chainId === Number(raw.destChainId));
+  if (!from || !to || from.chainId === to.chainId) return null;
+
+  const pinnedOrig = bridges?.[from.chainId];
+  const pinnedDest = bridges?.[to.chainId];
+  if (!isNonZeroAddress(pinnedOrig) || !isNonZeroAddress(pinnedDest)) return null;
+  if (raw.originBridge && raw.originBridge.toLowerCase() !== pinnedOrig.toLowerCase()) return null;
+  if (raw.destBridge && raw.destBridge.toLowerCase() !== pinnedDest.toLowerCase()) return null;
+
+  const findTok = (chain, addr) =>
+    Object.values(chain.tokens || {}).find((t) => String(t.address).toLowerCase() === String(addr || '').toLowerCase());
+  const pay = findTok(from, raw.originToken);
+  const receive = findTok(to, raw.destToken);
+  if (!pay || !receive) return null;
+
+  if (!raw.q || typeof raw.q !== 'object') return null;
+  let originAmount;
+  let stableOut;
+  let quotedDestAmount;
+  let minDestAmount;
+  let fixedFee;
+  let protocolFee;
+  let solverNet;
+  try {
+    originAmount = toBigIntStrict(raw.q.originAmount, 'originAmount');
+    stableOut = toBigIntStrict(raw.q.stableOut, 'stableOut');
+    quotedDestAmount = toBigIntStrict(raw.q.quotedDestAmount, 'quotedDestAmount');
+    minDestAmount = toBigIntStrict(raw.q.minDestAmount, 'minDestAmount');
+    fixedFee = toBigIntStrict(raw.q.fixedFee ?? 0n, 'fixedFee');
+    protocolFee = toBigIntStrict(raw.q.protocolFee ?? 0n, 'protocolFee');
+    solverNet = toBigIntStrict(raw.q.solverNet ?? 0n, 'solverNet');
+  } catch {
+    return null;
+  }
+  if (originAmount <= 0n || minDestAmount <= 0n || quotedDestAmount <= 0n) return null;
+  const fillDeadline = Number(raw.q.fillDeadline);
+  const refundAfter = Number(raw.q.refundAfter);
+  if (!Number.isSafeInteger(fillDeadline) || !Number.isSafeInteger(refundAfter) || refundAfter < fillDeadline + MIN_REFUND_DELAY_SECS) {
+    return null;
+  }
+
+  const recipient = isValidRecipientAddress(raw.recipient) ? raw.recipient : raw.account;
+  const optHash = (h) => (isBytes32(h) ? h : null);
+  const orderId = optHash(raw.orderId);
+
+  let missingTx = null;
+  if (raw.missingTx && typeof raw.missingTx === 'object') {
+    const mt = raw.missingTx;
+    const mtTo = String(mt.to || '').toLowerCase();
+    const allowedTarget = mtTo === pay.address.toLowerCase() || mtTo === pinnedOrig.toLowerCase();
+    if (allowedTarget && Number(mt.chainId) === from.chainId && HEX_DATA_RE.test(String(mt.data || ''))) {
+      missingTx = Object.freeze({
+        kind: String(mt.kind || ''),
+        chainId: from.chainId,
+        chainHex: '0x' + from.chainId.toString(16),
+        to: mt.to,
+        data: mt.data,
+        value: String(mt.value ?? '0x0'),
+      });
+    }
+  }
+
+  const qObj = {
+    ok: true,
+    mode: raw.q.mode === 'router' ? 'router' : 'direct',
+    originChainId: from.chainId,
+    destChainId: to.chainId,
+    originEid: from.eid,
+    destEid: to.eid,
+    originBridge: pinnedOrig,
+    destBridge: pinnedDest,
+    originToken: pay.address,
+    destToken: receive.address,
+    originAmount,
+    stableOut,
+    quotedDestAmount,
+    minDestAmount,
+    fixedFee,
+    protocolFee,
+    solverNet,
+    spreadBps: Number(raw.q.spreadBps || 0),
+    skewBps: Number(raw.q.skewBps || 0),
+    effectiveBps: Number(raw.q.effectiveBps || 0),
+    fillDeadline,
+    refundAfter,
+    estimatedFillSecs: Number(raw.q.estimatedFillSecs || 5),
+  };
+  qObj.feeBreakdown = computeFeeBreakdown(qObj);
+
+  return {
+    account: raw.account,
+    recipient,
+    from,
+    to,
+    pay,
+    receive,
+    simulated: false,
+    orderId,
+    started: Number(raw.started || Date.now()),
+    ended: raw.ended ? Number(raw.ended) : null,
+    openedAtSec: raw.openedAtSec != null ? Number(raw.openedAtSec) : null,
+    approved: Boolean(raw.approved),
+    opened: Boolean(raw.opened || orderId),
+    delivered: Boolean(raw.delivered),
+    terminal: Boolean(raw.terminal),
+    phase: raw.phase ? String(raw.phase) : null,
+    reportedFill: Boolean(raw.reportedFill),
+    refundPending: Boolean(raw.refundPending),
+    action: raw.action ? String(raw.action) : null,
+    approve: optHash(raw.approve),
+    approve_reset: optHash(raw.approve_reset),
+    openIntent: optHash(raw.openIntent),
+    destHash: optHash(raw.destHash),
+    settleHash: optHash(raw.settleHash),
+    refundHash: optHash(raw.refundHash),
+    pendingHash: optHash(raw.pendingHash),
+    missingTx,
+    q: Object.freeze(qObj),
+    snap: raw.snap && typeof raw.snap === 'object' ? raw.snap : null,
+  };
+}
+
+/**
+ * [W-1] Strictly re-hydrate persisted live orders for `account` against canonical `chains` and pinned `bridges`.
+ * Never throws on malformed/corrupted storage; drops tampered or mismatched entries cleanly.
+ */
+export function deserializePersistedOrders(raw, { account, chains = CHAINS, bridges = {} } = {}) {
+  if (!raw || typeof raw !== 'object' || !isNonZeroAddress(account)) {
+    return { activeOrder: null, history: [] };
+  }
+  const activeOrder = hydrateSingleOrder(raw.activeOrder, { account, chains, bridges });
+  const history = [];
+  const seen = new Set(activeOrder?.orderId ? [activeOrder.orderId.toLowerCase()] : []);
+  for (const item of Array.isArray(raw.history) ? raw.history : []) {
+    if (history.length >= 25) break;
+    const h = hydrateSingleOrder(item, { account, chains, bridges });
+    if (!h) continue;
+    const key = h.orderId ? h.orderId.toLowerCase() : null;
+    if (key && seen.has(key)) continue;
+    if (key) seen.add(key);
+    history.push(h);
+  }
+  return { activeOrder, history };
 }

@@ -1,10 +1,12 @@
 // Fely · Felynx Pro. The UI never constructs calldata or decodes contracts itself.
 import {
-  CHAINS, CHAIN_BY_ID, DEFAULT_MAX_QUOTE_AGE_MS, GLACIS_BASELINE_SECS, MIN_REFUND_DELAY_SECS, TESTNET_CHAINS,
+  CHAINS, CHAIN_BY_ID, DEFAULT_MAX_QUOTE_AGE_MS, GLACIS_BASELINE_SECS, MIN_OPEN_SEND_TIME_LEFT_SECS,
+  MIN_REFUND_DELAY_SECS, TESTNET_CHAINS,
   buildBridgeTxPlan, buildRefundTx, computeFeeBreakdown, createBridgeState, decodeUint256Result,
-  encodeAllowance, encodeBalanceOf, extractOrderIdFromReceipt, fetchIntentQuote, fetchOrderStatusOnChain,
-  formatUnits, formatUsd6, generateOrderNonce, isBytes32, isNonZeroAddress, isRefundEligible,
-  mapOrderStatusToPhase, normalizeChainId, pollOrderStatus, validateQuoteForSend,
+  deserializePersistedOrders, encodeAllowance, encodeBalanceOf, extractOrderIdFromReceipt, fetchIntentQuote,
+  fetchOrderStatusOnChain, formatUnits, formatUsd6, generateOrderNonce, isBytes32, isNonZeroAddress,
+  isRefundEligible, mapOrderStatusToPhase, normalizeChainId, pollOrderStatus, serializePersistedOrders,
+  validateQuoteForSend,
 } from './fast-bridge-core.mjs';
 
 import {
@@ -237,7 +239,86 @@ function drawContours() {
   }
 }
 
-// --- Wallet isolation and balances -------------------------------------------------------------
+// --- Wallet isolation, order persistence [W-1] and balances ------------------------------------
+function orderStorageKey(account = get().account) {
+  if (isPreview() || !isNonZeroAddress(account)) return null;
+  return `fely:orders:v1:${testnetMode ? 'testnet' : 'mainnet'}:${account.toLowerCase()}`;
+}
+
+function persistOrders() {
+  const key = orderStorageKey();
+  if (!key || typeof globalThis.localStorage === 'undefined') return;
+  try {
+    const payload = serializePersistedOrders({ activeOrder: get().activeOrder, history });
+    if (!payload.activeOrder && payload.history.length === 0) {
+      globalThis.localStorage.removeItem(key);
+    } else {
+      globalThis.localStorage.setItem(key, JSON.stringify(payload));
+    }
+  } catch {}
+}
+
+function restoreOrders(account, epoch) {
+  const key = orderStorageKey(account);
+  if (!key || typeof globalThis.localStorage === 'undefined') return;
+  let parsed = null;
+  try {
+    const raw = globalThis.localStorage.getItem(key);
+    if (raw) parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (!parsed || epoch !== sessionEpoch) return;
+  const restored = deserializePersistedOrders(parsed, { account, chains: ACTIVE_CHAINS, bridges: ACTIVE_BRIDGES });
+  history = restored.history;
+  if (restored.activeOrder) {
+    const active = restored.activeOrder;
+    const needsRetry = !active.terminal && !active.orderId && !active.missingTx;
+    const hydrated = needsRetry
+      ? { ...active, retry: true, issue: 'Transfer restored after reload. Refresh status to check its receipt.' }
+      : active;
+    state.setTxState({
+      activeOrder: hydrated,
+      txPhase: hydrated.terminal ? 'IDLE' : 'TRACKING',
+      openTxHash: hydrated.openIntent || null,
+      approvalTxHash: hydrated.approve || null,
+      lastError: null,
+    });
+    logGuard(`Restored ${hydrated.orderId ? short(hydrated.orderId) : 'pending transfer'} from local storage.`);
+    if (!hydrated.terminal) {
+      setScreen('tracker');
+      if (hydrated.orderId && pinned(hydrated.from, hydrated.to)) {
+        startLiveOrderPolling(get().activeOrder, epoch);
+      }
+      return;
+    }
+  }
+  render();
+}
+
+function handleLiveNetworkChange(chainId) {
+  sessionEpoch++;
+  const epoch = sessionEpoch;
+  stopQuotes();
+  pollAbort?.abort();
+  pollAbort = null;
+  switchingNetwork = false;
+  confirmedSwitch = null;
+  review = null;
+  balances.clear();
+  message = '';
+  state.setChainId(chainId);
+  closeDialog();
+  if (screen === 'review') setScreen(get().activeOrder ? 'tracker' : 'compose');
+  else render();
+  logGuard('Network changed. Active transfer preserved.', 'guard');
+  if (get().account) loadBalances();
+  const order = get().activeOrder;
+  if (order && !order.simulated && !order.terminal && order.orderId && pinned(order.from, order.to)) {
+    startLiveOrderPolling(order, epoch);
+  }
+}
+
 function stopQuotes() {
   quoteAbort?.abort();
   quoteAbort = null;
@@ -294,14 +375,20 @@ function accountsChanged(accounts) {
   if (!boundProvider || isPreview()) return;
   if (!isNonZeroAddress(accounts?.[0])) return disconnect();
   resetSession(accounts, get().chainId, 'Account changed. Session cleared.');
+  if (get().account) restoreOrders(get().account, sessionEpoch);
 }
 
 function chainChanged(chainId) {
   if (!boundProvider || isPreview()) return;
   // Some wallets emit the same switch after eth_chainId already confirmed
-  // it. That switch has already wiped the old session and loaded balances.
+  // it. That switch has already applied the new network and loaded balances.
   if (confirmedSwitch !== null && confirmedSwitch === get().chainId && normalizeChainId(chainId) === confirmedSwitch) {
     confirmedSwitch = null;
+    return;
+  }
+  // [W-1] Preserve active live orders and Refund buttons across wallet network switches!
+  if (get().account && (get().activeOrder || history.length > 0)) {
+    handleLiveNetworkChange(chainId);
     return;
   }
   resetSession(get().account, chainId, 'Network changed. Session cleared.');
@@ -405,6 +492,7 @@ async function connectWallet(chosenProvider = null, chosenName = '') {
       provider.on('disconnect', disconnect);
     }
     resetSession(accounts, chain, `Live wallet connected (${boundWalletName}).`);
+    if (get().account) restoreOrders(get().account, sessionEpoch);
   } catch (error) {
     if (epoch === sessionEpoch) {
       message = 'Could not connect. Check your wallet and try again.';
@@ -415,16 +503,16 @@ async function connectWallet(chosenProvider = null, chosenName = '') {
   }
 }
 
-async function switchNetwork() {
-  if (switchingNetwork || connecting || executing || get().activeOrder) return;
-  const { from } = route();
+async function switchNetwork(targetChain = null) {
+  if (switchingNetwork || connecting || executing || (!targetChain && get().activeOrder)) return;
+  const from = targetChain || route().from;
   const epoch = sessionEpoch;
   if (isPreview()) return resetSession(get().account, from.chainId, 'Simulator network changed. Session cleared.');
   if (!boundProvider) return;
   switchingNetwork = true;
   confirmedSwitch = null;
   message = '';
-  renderActions();
+  render();
   try {
     try {
       await boundProvider.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: from.chainHex }] });
@@ -649,6 +737,7 @@ function validationContext() {
     expectedOriginAmount: s.originAmountUnits, expectedOriginToken: s.originToken,
     expectedDestToken: s.destToken, expectedDestChainId: s.destChainId,
     expectedOriginBridge: pin(from), expectedDestBridge: pin(to),
+    minFillTimeLeftSecs: MIN_OPEN_SEND_TIME_LEFT_SECS,
     nowMs: Date.now(), maxAgeMs: DEFAULT_MAX_QUOTE_AGE_MS,
   };
 }
@@ -858,6 +947,7 @@ function renderPair(r) {
 }
 
 function recipientError(check) {
+  if (get().recipientBadChecksum) return 'Recipient address checksum is invalid. Check capitalization or paste a verified address.';
   if (get().recipientInvalid) return 'Enter a valid, non-zero EVM address starting with 0x.';
   if (get().recipientOverride && (check || checkSend()).reason === 'forbidden_recipient') {
     return 'A bridge or token contract cannot receive this transfer.';
@@ -1185,6 +1275,30 @@ async function readAllowance(q, epoch) {
   return decodeUint256Result(hex, 'allowance');
 }
 
+// [W-4] Warn before signing if the default recipient (connected wallet) is a smart-contract wallet
+// that may not be deployed at the exact same address on the destination chain!
+async function checkSmartContractRecipient(recipient, from, to, epoch) {
+  if (isPreview() || !isNonZeroAddress(recipient) || get().recipientOverride) return '';
+  try {
+    const originCode = await walletRead({ method: 'eth_getCode', params: [recipient, 'latest'] }, epoch);
+    ensureSession(epoch);
+    const isContractOnOrigin = typeof originCode === 'string' && /^0x[0-9a-fA-F]+$/.test(originCode) && originCode !== '0x' && !/^0x0+$/.test(originCode);
+    if (!isContractOnOrigin) return '';
+    const destRpcUrl = ACTIVE_READ_RPCS[to.chainId] || null;
+    if (destRpcUrl) {
+      try {
+        const destCode = await jsonRpcRead(destRpcUrl, 'eth_getCode', [recipient, 'latest'], AbortSignal.timeout(3500));
+        const hasDestCode = typeof destCode === 'string' && /^0x[0-9a-fA-F]+$/.test(destCode) && destCode !== '0x' && !/^0x0+$/.test(destCode);
+        if (hasDestCode) return '';
+        return `Connected wallet is a smart contract on ${from.name} with no contract deployed at this address on ${to.name}. Set an EOA recipient to avoid losing funds.`;
+      } catch {}
+    }
+    return `Connected wallet is a smart contract on ${from.name}. Verify the exact same address exists on ${to.name} before confirming, or set an EOA recipient.`;
+  } catch {
+    return '';
+  }
+}
+
 async function startReview() {
   if (executing || switchingNetwork || quoteAbort || quoteDebounce) return;
   if (get().activeOrder || screen !== 'compose') return;
@@ -1197,10 +1311,14 @@ async function startReview() {
   message = '';
   render();
   try {
+    const r = route();
     const allowance = await readAllowance(q, epoch);
     ensureSession(epoch);
     const plan = makePlan(q, allowance, generateOrderNonce());
-    review = { q, plan, allowance, recipient: plan.recipient, ...route(), ready: false };
+    const contractWalletWarning = await checkSmartContractRecipient(plan.recipient, r.from, r.to, epoch);
+    ensureSession(epoch);
+    if (contractWalletWarning) logGuard(contractWalletWarning, 'guard');
+    review = { q, plan, allowance, recipient: plan.recipient, contractWalletWarning, ...r, ready: false };
     renderReviewTerms();
     // The primary actions align across screens. A double click on Review
     // must never double as consent to the wallet request below it.
@@ -1290,7 +1408,7 @@ function renderReview() {
   const { q } = review;
   const ms = remaining(q);
   const stale = !ms || !checkSend(q).ok;
-  note('reviewAlert', stale ? 'Quote expired. Refresh to review the updated amounts.' : '');
+  note('reviewAlert', stale ? 'Quote expired. Refresh to review the updated amounts.' : (review.contractWalletWarning || ''));
   $('confirmBtn').dataset.stale = String(stale);
   $('confirmBtn').classList.toggle('entering', !review.ready);
   $('confirmBtn').disabled = executing || !review.ready;
@@ -1349,8 +1467,14 @@ async function walletStep(step, epoch, check, submitted) {
   await verifyWallet(epoch);
   ensureSession(epoch);
   check();
-  const tx = { from: get().account, to: step.to, data: step.data, value: step.value };
-  const result = await walletRead({ method: 'eth_call', params: [{ ...tx }, 'latest'] }, epoch);
+  const callTx = { from: get().account, to: step.to, data: step.data, value: step.value };
+  // [W-2] Pin explicit hex chainId on every eth_sendTransaction payload (approve, openIntent, refund)
+  if (step.chainId != null && get().chainId !== step.chainId) {
+    throw new Error('Wrong network.');
+  }
+  const chainHex = step.chainHex || (step.chainId != null ? '0x' + Number(step.chainId).toString(16) : null);
+  const sendTx = chainHex ? { ...callTx, chainId: chainHex } : callTx;
+  const result = await walletRead({ method: 'eth_call', params: [{ ...callTx }, 'latest'] }, epoch);
   ensureSession(epoch);
   if (step.kind.startsWith('approve') && result !== '0x' && decodeUint256Result(result) !== 1n) {
     throw new Error('Approval simulation failed.');
@@ -1360,7 +1484,7 @@ async function walletStep(step, epoch, check, submitted) {
   check();
   let hash;
   try {
-    hash = await boundProvider.request({ method: 'eth_sendTransaction', params: [tx] });
+    hash = await boundProvider.request({ method: 'eth_sendTransaction', params: [sendTx] });
   } catch (error) {
     if (error?.code === 4001) throw error;
     throw new UnknownSubmission(step);
@@ -1381,6 +1505,7 @@ function updateOrder(patch, tx = {}) {
   const order = { ...get().activeOrder, ...patch };
   if (order.terminal && !order.ended) order.ended = Date.now();
   state.setTxState({ activeOrder: order, ...tx });
+  persistOrders();
   if (screen === 'tracker' && !pastReceipt) {
     renderTracker();
     $('activeCount').hidden = !openOrder();
@@ -1398,6 +1523,7 @@ function startOrder(data) {
     txPhase: 'TRACKING', approvalTxHash: null, openTxHash: null, lastError: null,
     activeOrder: { ...data, started: Date.now(), simulated: isPreview(), account: get().account },
   });
+  persistOrders();
   setScreen('tracker');
 }
 
@@ -1420,7 +1546,7 @@ async function runBridgeExecution() {
     const plan = makePlan(q, allowance, reviewed.plan.nonce);
     if (allowance !== reviewed.allowance || plan.recipient !== reviewed.recipient
         || plan.steps.length !== reviewed.plan.steps.length
-        || plan.steps.some((step, i) => ['kind', 'to', 'data', 'value'].some(key => step[key] !== reviewed.plan.steps[i][key]))) {
+        || plan.steps.some((step, i) => ['kind', 'chainId', 'to', 'data', 'value'].some(key => step[key] !== reviewed.plan.steps[i][key]))) {
       throw new Error('Wallet conditions changed. Review again.');
     }
     startOrder({ ...reviewed, plan, approved: plan.steps.length === 1 });
@@ -1430,6 +1556,10 @@ async function runBridgeExecution() {
       const opening = step.kind === 'openIntent';
       const check = () => {
         assertQuote(q);
+        // [W-5] Guard against slow wallet confirmation leaving fillDeadline too close to solver refusal floor!
+        if (opening && q.fillDeadline - seconds() < MIN_OPEN_SEND_TIME_LEFT_SECS) {
+          throw new Error('Fill deadline too close to expiry. Refresh for a new quote.');
+        }
         if (get().account !== get().activeOrder.account || state.getEffectiveRecipient() !== plan.recipient) {
           throw new Error('Wallet or recipient changed.');
         }
@@ -1479,12 +1609,13 @@ async function runBridgeExecution() {
       return;
     }
     message = error instanceof TransactionReverted ? 'Transaction reverted. Review the transfer before retrying.'
-      : !remaining(q)
+      : (!remaining(q) || q.fillDeadline - seconds() < MIN_OPEN_SEND_TIME_LEFT_SECS)
       ? `${order?.approved && reviewed.plan.steps.length > 1 ? 'Approval confirmed. ' : ''}The transfer hasn’t started. Review a new quote.`
       : pending ? 'Check the wallet transaction receipt before retrying.'
         : 'Transfer stopped before opening. Check your wallet and review again.';
     review = null;
     state.setTxState({ activeOrder: null, txPhase: 'IDLE', lastError: error.message });
+    persistOrders();
     setScreen('compose');
   } finally {
     if (epoch === sessionEpoch) {
@@ -1636,13 +1767,22 @@ async function jsonRpcRead(rpcUrl, method, params, signal) {
 function rpcOptions(order, epoch, signal) {
   const { from, to } = order;
   if (isPreview() || order.simulated || !pinned(from, to)) throw new Error('No pinned live route.');
+  const originRpcUrl = ACTIVE_READ_RPCS[from.chainId] || null;
   const destRpcUrl = ACTIVE_READ_RPCS[to.chainId] || null;
   return {
     originBridge: pin(from), destBridge: pin(to),
-    originRpcCall: ({ to: address, data }) => {
+    originRpcCall: async ({ to: address, data }) => {
       ensureSession(epoch);
-      if (signal.aborted || get().chainId !== from.chainId) throw new Error('Wrong network.');
-      return walletRead({ method: 'eth_call', params: [{ to: address, data }, 'latest'] }, epoch);
+      if (signal.aborted) throw new Error('Aborted.');
+      if (get().chainId === from.chainId) {
+        return walletRead({ method: 'eth_call', params: [{ to: address, data }, 'latest'] }, epoch);
+      }
+      // [W-1] When wallet is on another chain, read origin escrow cleanly via independent pinned RPC!
+      if (!originRpcUrl) throw new Error('Wrong network.');
+      if (normalizeChainId(await jsonRpcRead(originRpcUrl, 'eth_chainId', [], signal)) !== from.chainId) {
+        throw new Error(`Unexpected ${from.name} network.`);
+      }
+      return jsonRpcRead(originRpcUrl, 'eth_call', [{ to: address, data }, 'latest'], signal);
     },
     // Never read a destination contract through the wallet's origin network.
     destRpcCall: !destRpcUrl ? undefined : async ({ to: address, data }) => {
@@ -1653,8 +1793,12 @@ function rpcOptions(order, epoch, signal) {
     },
     originBlockTimestamp: async () => {
       try {
-        if (signal.aborted || get().chainId !== from.chainId) return null;
-        const blk = await walletRead({ method: 'eth_getBlockByNumber', params: ['latest', false] }, epoch);
+        if (signal.aborted) return null;
+        const blk = get().chainId === from.chainId
+          ? await walletRead({ method: 'eth_getBlockByNumber', params: ['latest', false] }, epoch)
+          : originRpcUrl
+            ? await jsonRpcRead(originRpcUrl, 'eth_getBlockByNumber', ['latest', false], signal)
+            : null;
         const ts = blk?.timestamp ? Number(BigInt(blk.timestamp)) : null;
         return Number.isFinite(ts) && ts > 0 ? ts : null;
       } catch {
@@ -1778,7 +1922,10 @@ async function retryTracking(order) {
   try {
     await verifyWallet(epoch);
     ensureSession(epoch);
-    if (!pinned(order.from, order.to) || get().chainId !== order.from.chainId) throw new Error('Wrong network.');
+    if (!pinned(order.from, order.to)) throw new Error('Wrong network.');
+    if ((!order.orderId || order.refundPending) && get().chainId !== order.from.chainId) {
+      throw new Error(`Switch wallet to ${order.from.name} to check this receipt.`);
+    }
     if (!order.orderId || order.refundPending) {
       const approval = !order.orderId && order.action?.startsWith('approve');
       const opening = !order.orderId && !approval;
@@ -1790,6 +1937,7 @@ async function retryTracking(order) {
       if (!receipt) throw new Error('Still waiting for confirmation.');
       if (approval || (opening && !receiptSucceeded(receipt))) {
         state.setTxState({ activeOrder: null, txPhase: 'IDLE', openTxHash: null, approvalTxHash: null });
+        persistOrders();
         message = receiptSucceeded(receipt) ? 'Approval confirmed. Review a fresh quote before opening.'
           : 'The transaction reverted. Review a new quote to retry.';
         setScreen('compose');
@@ -1841,6 +1989,10 @@ async function refund() {
   if (executing) return;
   const order = get().activeOrder;
   if (pastReceipt || !order?.snap?.refundable || order.refundPending || order.missingTx) return;
+  // [W-1] If user switched networks while tracking, switch smoothly back to origin chain for refund!
+  if (!isPreview() && get().chainId !== order.from.chainId) {
+    return switchNetwork(order.from);
+  }
   const epoch = sessionEpoch;
   let refundHash;
   executing = true;
@@ -2052,12 +2204,19 @@ function renderTracker() {
   $('refundRow').hidden = !refundFlow || terminal || Boolean(pastReceipt) || recovering;
   if (refundFlow && !terminal) {
     const eligible = o.snap?.refundable && !o.refundPending;
+    const wrongChainForRefund = eligible && !o.simulated && get().chainId !== from.chainId;
     $('refundCountdown').textContent = eligible ? 'Unlocked' : '';
     $('refundStatusLabel').textContent = o.simulated
       ? 'Accelerated preview. The full deposit returns to your original wallet.'
-      : 'The full deposit returns to the sending wallet. No protocol fee. Wallet gas applies.';
-    $('refundBtn').textContent = o.refundPending ? 'Checking refund…' : 'Refund ' + amountText(q.originAmount, pay);
-    $('refundBtn').disabled = !eligible || executing;
+      : wrongChainForRefund
+        ? `Switch your wallet back to ${from.name} to claim the full deposit with no protocol fee.`
+        : 'The full deposit returns to the sending wallet. No protocol fee. Wallet gas applies.';
+    $('refundBtn').textContent = o.refundPending
+      ? 'Checking refund…'
+      : wrongChainForRefund
+        ? `Switch to ${from.name} to refund`
+        : 'Refund ' + amountText(q.originAmount, pay);
+    $('refundBtn').disabled = !eligible || executing || switchingNetwork;
   }
   $('finishBtn').hidden = !terminal && !o.retry && !o.issue && !refundFlow && !o.opened;
   $('finishBtn').disabled = executing;
@@ -2077,6 +2236,7 @@ function finish() {
   if (!pastReceipt && order?.terminal) {
     history = [order, ...history].slice(0, 25);
     state.setTxState({ activeOrder: null, approvalTxHash: null, openTxHash: null, txPhase: 'IDLE' });
+    persistOrders();
     if (order.simulated) state.setChainId(get().originChainId);
     // Returning to a draft always gets a new quote. Keep the raw recipient,
     // including any validation error, in this wallet session only.
@@ -2369,12 +2529,37 @@ setText('comparisonNote', testnetMode
 // while the two modules were still loading on a slower connection.
 const initialAmount = $('amountInput');
 previewExample = isPreview() && initialAmount.value === initialAmount.defaultValue ? '500.00' : null;
+// [W-1] Passive non-prompting reconnect on reload in live mode so an already-authorized wallet
+// immediately restores its open transfer and Refund button after a page refresh!
+async function tryAutoReconnect() {
+  if (isPreview() || connecting || executing || get().account) return;
+  const wallets = availableWallets();
+  for (const w of wallets) {
+    try {
+      const accounts = await w.provider.request({ method: 'eth_accounts' });
+      if (!isNonZeroAddress(accounts?.[0])) continue;
+      const chain = await w.provider.request({ method: 'eth_chainId' });
+      if (get().account) return;
+      detachProvider();
+      boundProvider = w.provider;
+      boundWalletName = w.name || 'Connected wallet';
+      w.provider.on('accountsChanged', accountsChanged);
+      w.provider.on('chainChanged', chainChanged);
+      w.provider.on('disconnect', disconnect);
+      resetSession(accounts, chain, `Reconnected (${boundWalletName}).`);
+      if (get().account) restoreOrders(get().account, sessionEpoch);
+      return;
+    } catch {}
+  }
+}
+
 state.setTypedAmount(initialAmount.value);
 requestQuote().then(() => {
   for (const element of document.querySelectorAll('[data-pending]')) {
     element.inert = false;
     element.removeAttribute('data-pending');
   }
+  if (!isPreview()) setTimeout(tryAutoReconnect, 150);
 });
 // The decorative background never blocks the first quote.
 requestAnimationFrame(drawContours);
