@@ -2758,25 +2758,30 @@ export async function pollOrderStatus(
 
 const HEX_DATA_RE = /^0x[0-9a-fA-F]*$/;
 
+function serializeStep(step, from) {
+  if (!step || typeof step !== 'object' || !isNonZeroAddress(step.to) || !HEX_DATA_RE.test(String(step.data || ''))) {
+    return null;
+  }
+  return {
+    kind: String(step.kind || ''),
+    chainId: Number(step.chainId || from.chainId),
+    chainHex: String(step.chainHex || from.chainHex || '0x' + Number(from.chainId).toString(16)),
+    to: step.to,
+    data: step.data,
+    value: String(step.value ?? '0x0'),
+  };
+}
+
 function serializeSingleOrder(o) {
   if (!o || typeof o !== 'object' || o.simulated || o.example) return null;
-  // Persist only orders that were actually submitted, opened, or awaiting recovery/refund
+  // Persist only orders that were actually submitted, opened, or awaiting prompt/recovery/refund
   if (!o.opened && !o.orderId && !o.pendingHash && !o.missingTx && !o.refundPending && !o.terminal) return null;
   const lookupOnly = o.lookupOnly === true && isBytes32(o.orderId);
   if (!o.q || !o.from || !o.to || !o.pay || (!lookupOnly && !o.receive) || !isNonZeroAddress(o.account)) return null;
   const q = o.q;
   const optHash = (h) => (isBytes32(h) ? h : null);
-  const missingTx =
-    o.missingTx && isNonZeroAddress(o.missingTx.to) && HEX_DATA_RE.test(String(o.missingTx.data || ''))
-      ? {
-          kind: String(o.missingTx.kind || ''),
-          chainId: Number(o.missingTx.chainId || o.from.chainId),
-          chainHex: String(o.missingTx.chainHex || o.from.chainHex || '0x' + Number(o.from.chainId).toString(16)),
-          to: o.missingTx.to,
-          data: o.missingTx.data,
-          value: String(o.missingTx.value ?? '0x0'),
-        }
-      : null;
+  const missingTx = serializeStep(o.missingTx, o.from);
+  const recoveryStep = serializeStep(o.recoveryStep, o.from);
 
   return {
     v: 1,
@@ -2810,6 +2815,7 @@ function serializeSingleOrder(o) {
     refundHash: optHash(o.refundHash),
     pendingHash: optHash(o.pendingHash),
     missingTx,
+    recoveryStep,
     q: lookupOnly ? {
       originAmount: BigInt(q.originAmount).toString(),
       refundAfter: Number(q.refundAfter),
@@ -2961,13 +2967,12 @@ function hydrateSingleOrder(raw, { account, chains, bridges }) {
   const optHash = (h) => (isBytes32(h) ? h : null);
   const orderId = optHash(raw.orderId);
 
-  let missingTx = null;
-  if (raw.missingTx && typeof raw.missingTx === 'object') {
-    const mt = raw.missingTx;
+  const hydrateStep = (mt) => {
+    if (!mt || typeof mt !== 'object') return null;
     const mtTo = String(mt.to || '').toLowerCase();
     const allowedTarget = mtTo === pay.address.toLowerCase() || mtTo === pinnedOrig.toLowerCase();
     if (allowedTarget && Number(mt.chainId) === from.chainId && HEX_DATA_RE.test(String(mt.data || ''))) {
-      missingTx = Object.freeze({
+      return Object.freeze({
         kind: String(mt.kind || ''),
         chainId: from.chainId,
         chainHex: '0x' + from.chainId.toString(16),
@@ -2976,7 +2981,10 @@ function hydrateSingleOrder(raw, { account, chains, bridges }) {
         value: String(mt.value ?? '0x0'),
       });
     }
-  }
+    return null;
+  };
+  const missingTx = hydrateStep(raw.missingTx);
+  const recoveryStep = hydrateStep(raw.recoveryStep);
 
   const qObj = {
     ok: !lookupOnly,
@@ -3034,6 +3042,7 @@ function hydrateSingleOrder(raw, { account, chains, bridges }) {
     refundHash: optHash(raw.refundHash),
     pendingHash: optHash(raw.pendingHash),
     missingTx,
+    recoveryStep,
     q: Object.freeze(qObj),
     snap: raw.snap && typeof raw.snap === 'object' ? raw.snap : null,
   };
@@ -3062,13 +3071,26 @@ export function deserializePersistedOrders(raw, { account, chains = CHAINS, brid
   return { activeOrder, history };
 }
 
+function orderStageRank(o) {
+  if (!o || typeof o !== 'object') return 0;
+  if (o.opened || (typeof o.orderId === 'string' && isBytes32(o.orderId))) return 3;
+  if (typeof o.openIntent === 'string' && isBytes32(o.openIntent)) return 2;
+  if ((o.missingTx && o.missingTx.kind === 'openIntent') || (o.action === 'openIntent' && Boolean(o.missingTx || o.promptOpen))) {
+    return 1;
+  }
+  return 0;
+}
+
 function orderProgressRank(o) {
   if (!o || typeof o !== 'object') return 0;
   let score = 0;
   if (o.terminal) score += 1000;
   if (o.delivered) score += 400;
-  if (o.opened || o.orderId) score += 100;
+  if (o.opened || (typeof o.orderId === 'string' && isBytes32(o.orderId))) score += 150;
+  if (typeof o.openIntent === 'string' && isBytes32(o.openIntent)) score += 60;
   if (o.approved) score += 20;
+  if (o.missingTx && o.missingTx.kind === 'openIntent') score += 10;
+  if (typeof o.pendingHash === 'string' && isBytes32(o.pendingHash)) score += 5;
   if (o.refundHash || o.settleHash || o.destHash) score += 50;
   return score;
 }
@@ -3087,9 +3109,23 @@ function pickRicherOrder(a, b) {
 }
 
 /**
- * [W-1 / Multi-Tab] Merge persisted order payloads from two browser tabs without losing
- * either tab's open orders or history entries.
+ * [W-1 / W12-5] Match two persisted orders representing the same logical transfer across lifecycle
+ * upgrades (localId -> openIntent tx hash -> canonical orderId), preventing phantom history duplicates!
  */
+function sameOrderIdentity(a, b) {
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (typeof a.orderId === 'string' && isBytes32(a.orderId) && typeof b.orderId === 'string' && isBytes32(b.orderId)) {
+    if (a.orderId.toLowerCase() === b.orderId.toLowerCase()) return true;
+  }
+  if (typeof a.openIntent === 'string' && isBytes32(a.openIntent) && typeof b.openIntent === 'string' && isBytes32(b.openIntent)) {
+    if (a.openIntent.toLowerCase() === b.openIntent.toLowerCase()) return true;
+  }
+  if (typeof a.localId === 'string' && a.localId.length > 0 && typeof b.localId === 'string' && b.localId.length > 0) {
+    if (a.localId.toLowerCase() === b.localId.toLowerCase()) return true;
+  }
+  return false;
+}
+
 function orderPersistenceKey(item) {
   if (!item || typeof item !== 'object') return null;
   if (typeof item.orderId === 'string' && isBytes32(item.orderId)) return `id:${item.orderId.toLowerCase()}`;
@@ -3107,7 +3143,8 @@ function hasLiveSubmissionRisk(item) {
     (item.action === 'approve' || item.action === 'approve_reset') &&
     !item.opened &&
     !isBytes32(item.orderId) &&
-    !isBytes32(item.openIntent);
+    !isBytes32(item.openIntent) &&
+    !(item.missingTx && item.missingTx.kind === 'openIntent');
   if (isApproveOnly) return false;
   return Boolean(
     (typeof item.orderId === 'string' && isBytes32(item.orderId)) ||
@@ -3118,50 +3155,74 @@ function hasLiveSubmissionRisk(item) {
   );
 }
 
+function parseClearedTombstone(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return null;
+  const atIdx = s.lastIndexOf('@');
+  if (atIdx > 0) {
+    const id = s.slice(0, atIdx);
+    const stage = Number(s.slice(atIdx + 1));
+    if (id && Number.isInteger(stage) && stage >= 0 && stage <= 3) {
+      return { id, maxStage: stage, canonical: `${id}@${stage}` };
+    }
+  }
+  // Legacy bare tombstones (without @stage) clear stage-0 pre-open drafts or exact orderId clears,
+  // NEVER deleting an order that another tab already advanced to openIntent/orderId ([W12-2])!
+  return { id: s, maxStage: isBytes32(s) ? 3 : 0, canonical: s };
+}
+
 /**
- * [W-1 / W10-1 / W10-2 / Multi-Tab] Merge persisted order payloads from two browser tabs without losing
- * either tab's live orders or history entries, while respecting deliberate clears (`cleared` tombstones),
- * never resurrecting abandoned pre-open approval drafts, and never letting a foreign-account lookup overwrite
+ * [W-1 / W10-1 / W10-2 / W12-2 / W12-5] Merge persisted order payloads from two browser tabs without losing
+ * either tab's live orders or history entries, scoping tombstones to the stage cleared (so a stale tab's
+ * approval clear NEVER deletes another tab's live openIntent!), collapsing lifecycle upgrades via
+ * `sameOrderIdentity` (zero phantom history rows), and never letting a foreign-account lookup overwrite
  * the user's own pending order!
  */
 export function mergePersistedOrders(existingPayload, incomingPayload) {
   const ex = existingPayload && typeof existingPayload === 'object' ? existingPayload : null;
   const inc = incomingPayload && typeof incomingPayload === 'object' ? incomingPayload : { v: 1, activeOrder: null, history: [] };
-  const clearedSet = new Set(
-    [
-      ...(Array.isArray(ex?.cleared) ? ex.cleared : []),
-      ...(Array.isArray(inc?.cleared) ? inc.cleared : []),
-    ]
-      .filter((x) => typeof x === 'string' && x.length > 0)
-      .map((x) => x.toLowerCase()),
-  );
+  const clearedById = new Map();
+  for (const raw of [...(Array.isArray(ex?.cleared) ? ex.cleared : []), ...(Array.isArray(inc?.cleared) ? inc.cleared : [])]) {
+    const parsed = parseClearedTombstone(raw);
+    if (!parsed) continue;
+    const prev = clearedById.get(parsed.id);
+    if (prev == null || parsed.maxStage > prev.maxStage) {
+      clearedById.set(parsed.id, parsed);
+    }
+  }
   const isCleared = (item) => {
     if (!item || typeof item !== 'object') return false;
+    const stage = orderStageRank(item);
     const loc = typeof item.localId === 'string' ? item.localId.toLowerCase() : null;
     const oid = typeof item.orderId === 'string' && isBytes32(item.orderId) ? item.orderId.toLowerCase() : null;
-    return Boolean((loc && clearedSet.has(loc)) || (oid && clearedSet.has(oid)));
+    const tx = typeof item.openIntent === 'string' && isBytes32(item.openIntent) ? item.openIntent.toLowerCase() : null;
+    for (const id of [loc, oid, tx]) {
+      if (!id) continue;
+      const entry = clearedById.get(id);
+      if (entry && stage <= entry.maxStage) return true;
+    }
+    return false;
   };
+  const clearedList = [...clearedById.values()].map((e) => e.canonical).slice(-25);
 
   if (!ex) {
-    const cleared = [...clearedSet].slice(-25);
     return {
       v: 1,
       activeOrder: inc.activeOrder || null,
       history: Array.isArray(inc.history) ? inc.history.slice(0, 25) : [],
-      ...(cleared.length > 0 ? { cleared } : {}),
+      ...(clearedList.length > 0 ? { cleared: clearedList } : {}),
     };
   }
 
-  const byKey = new Map();
-  const anonHistory = [];
+  const histItems = [];
   const addHist = (item) => {
     if (!item || typeof item !== 'object') return;
-    const key = orderPersistenceKey(item);
-    if (!key) {
-      anonHistory.push(item);
-      return;
+    const idx = histItems.findIndex((existing) => sameOrderIdentity(existing, item));
+    if (idx >= 0) {
+      histItems[idx] = pickRicherOrder(histItems[idx], item);
+    } else {
+      histItems.push(item);
     }
-    byKey.set(key, pickRicherOrder(byKey.get(key), item));
   };
 
   for (const h of Array.isArray(ex.history) ? ex.history : []) addHist(h);
@@ -3175,44 +3236,43 @@ export function mergePersistedOrders(existingPayload, incomingPayload) {
       !isNonZeroAddress(exActive.account) ||
       !isNonZeroAddress(activeOrder.account) ||
       exActive.account.toLowerCase() === activeOrder.account.toLowerCase();
-    const aKey = orderPersistenceKey(activeOrder);
-    const eKey = orderPersistenceKey(exActive);
     if (!sameAccount && activeOrder.lookupOnly) {
       activeOrder = exActive;
-    } else if (aKey && eKey && aKey === eKey) {
+    } else if (sameOrderIdentity(exActive, activeOrder)) {
       activeOrder = pickRicherOrder(exActive, activeOrder);
     } else if (activeOrder.lookupOnly && !exActive.terminal && hasLiveSubmissionRisk(exActive)) {
-      if (sameAccount && aKey && !byKey.has(aKey)) addHist(activeOrder);
+      if (sameAccount) addHist(activeOrder);
       activeOrder = exActive;
     } else if (!isCleared(exActive) && hasLiveSubmissionRisk(exActive)) {
-      if (!eKey || !byKey.has(eKey)) addHist(exActive);
+      addHist(exActive);
     }
   } else if (!activeOrder && exActive) {
-    const eKey = orderPersistenceKey(exActive);
-    const alreadyTerminalInIncoming = eKey && byKey.get(eKey)?.terminal;
+    const histMatch = histItems.find((h) => sameOrderIdentity(h, exActive));
+    const alreadyTerminalInIncoming = Boolean(histMatch?.terminal);
     if (!alreadyTerminalInIncoming && !exActive.terminal && !isCleared(exActive) && hasLiveSubmissionRisk(exActive)) {
       activeOrder = exActive;
-    } else if (eKey && (exActive.terminal || alreadyTerminalInIncoming)) {
+    } else if (exActive.terminal || alreadyTerminalInIncoming) {
       addHist(exActive);
     }
   }
 
-  const activeKey = orderPersistenceKey(activeOrder);
-  if (activeKey && byKey.has(activeKey)) {
-    const merged = pickRicherOrder(byKey.get(activeKey), activeOrder);
-    if (merged.terminal && !inc.activeOrder) {
-      byKey.set(activeKey, merged);
-      activeOrder = null;
-    } else {
+  if (activeOrder) {
+    for (let i = histItems.length - 1; i >= 0; i--) {
+      if (!sameOrderIdentity(histItems[i], activeOrder)) continue;
+      const merged = pickRicherOrder(histItems[i], activeOrder);
+      if (merged.terminal && !inc.activeOrder) {
+        histItems[i] = merged;
+        activeOrder = null;
+        break;
+      }
       activeOrder = merged;
-      byKey.delete(activeKey);
+      histItems.splice(i, 1);
     }
   }
 
-  const mergedHistory = [...byKey.values(), ...anonHistory]
+  const mergedHistory = histItems
     .sort((x, y) => Number(y.ended || y.started || 0) - Number(x.ended || x.started || 0))
     .slice(0, 25);
-  const cleared = [...clearedSet].slice(-25);
 
-  return { v: 1, activeOrder, history: mergedHistory, ...(cleared.length > 0 ? { cleared } : {}) };
+  return { v: 1, activeOrder, history: mergedHistory, ...(clearedList.length > 0 ? { cleared: clearedList } : {}) };
 }

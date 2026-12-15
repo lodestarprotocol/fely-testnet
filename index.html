@@ -282,8 +282,11 @@
         </div>
         <div class="hero" id="reviewHero"></div>
         <div class="detail-list" id="reviewDetails"></div>
-        <div class="approval" id="approvalInfo"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span></span></div>
-        <p class="notice" id="reviewAlert" role="alert" hidden></p>
+        <div class="review-notes">
+          <div class="approval" id="approvalInfo"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span></span></div>
+          <div class="approval" id="reviewAlert" role="status" hidden><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><span></span></div>
+        </div>
+        <p class="notice" id="reviewWarning" role="alert" hidden></p>
         <button class="cta" id="confirmBtn" type="button">Confirm transfer</button>
       </section>
       <section class="stage" id="tracker" aria-labelledby="trackerTitle" hidden>
@@ -301,6 +304,7 @@
           <input type="text" class="text-input address" id="recoveryHash" placeholder="0x…" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="recoveryError">
           <div class="field-error" id="recoveryError" role="alert" hidden></div>
           <button class="secondary wide" type="button" id="recoverBtn">Check transaction</button>
+          <button class="plain wide" type="button" id="dismissRecoveryBtn" hidden>Nothing was sent — clear transfer</button>
         </section>
         <div class="refund" id="refundRow" hidden>
           <div class="row">

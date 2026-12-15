@@ -435,10 +435,12 @@ h1 span { padding-top: 3px; color: var(--muted); font-size: 13px; font-weight: 4
 #ttlLabel { min-width: 22px; text-align: right; }
 #ttlProgress { width: 58px; height: 3px; border: 0; border-radius: 4px; overflow: hidden; appearance: none; background: #363341; accent-color: var(--violet); }
 #ttlProgress::-webkit-progress-bar { background: #363341; }
-#ttlProgress::-webkit-progress-value { background: var(--violet); transition: width .25s linear; }
+#ttlProgress::-webkit-progress-value { background: var(--violet); }
 #ttlProgress::-moz-progress-bar { background: var(--violet); }
-#ttlProgress.restart::-webkit-progress-value,
-.stale #ttlProgress::-webkit-progress-value { transition: none; }
+@media (prefers-reduced-motion: no-preference) {
+  #refreshQuoteBtn:not(.stale) #ttlProgress:not(.restart)::-webkit-progress-value { transition: width 1s linear; }
+  #refreshQuoteBtn:not(.stale) #ttlProgress:not(.restart)::-moz-progress-bar { transition: width 1s linear; }
+}
 .stale #ttlLabel { color: var(--gold); }
 .inspector-link { min-height: 36px; font-size: 12px; font-weight: 450; margin-top: 12px; color: #848395; }
 .inspector-link .icon { width: 15px; height: 15px; }
@@ -525,7 +527,15 @@ h1 span { padding-top: 3px; color: var(--muted); font-size: 13px; font-weight: 4
   padding: 13px;
   font-size: 13px;
 }
-.approval { display: flex; gap: 9px; }
+/* The approval reserves its space when the quote expires. Wallet warnings stay separate. */
+.review-notes { display: grid; }
+.approval { grid-area: 1 / 1; display: flex; gap: 9px; }
+.review-notes:has(#reviewAlert:not([hidden])) #approvalInfo { visibility: hidden; }
+#reviewAlert { align-items: center; }
+#reviewAlert .icon { color: var(--gold); margin-top: 0; }
+#reviewWarning { margin-top: 0; }
+.approval > span { min-width: 0; }
+.approval strong { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
 .approval .icon { color: var(--mint); margin-top: 2px; }
 .refund { margin-bottom: 0; }
 .refund p { margin: 8px 0 12px; }
