@@ -2787,6 +2787,7 @@ function serializeSingleOrder(o) {
     destChainId: Number(o.to.chainId),
     originToken: o.pay.address,
     destToken: lookupOnly ? null : o.receive.address,
+    localId: typeof o.localId === 'string' && o.localId.length > 0 && o.localId.length <= 64 ? o.localId : null,
     originBridge: q.originBridge || null,
     destBridge: q.destBridge || null,
     orderId: optHash(o.orderId),
@@ -2868,22 +2869,42 @@ function serializeSingleOrder(o) {
 }
 
 /**
- * [W-1] Serialize live non-simulated active order & recent history into a bounded JSON-safe payload.
+ * [W-1 / W10-1 / W10-2] Serialize live non-simulated active order & recent history into a bounded JSON-safe payload.
+ * Optionally accepts `account` (drops mismatched foreign-account orders) and `clearedIds` (explicit tombstones so
+ * a deliberately cleared pre-open/reverted transfer is never resurrected by mergePersistedOrders).
  */
-export function serializePersistedOrders({ activeOrder = null, history = [] } = {}) {
-  const act = serializeSingleOrder(activeOrder);
+export function serializePersistedOrders({ activeOrder = null, history = [], account = null, clearedIds = [] } = {}) {
+  const acctLower = isNonZeroAddress(account) ? account.toLowerCase() : null;
+  const rawAct = serializeSingleOrder(activeOrder);
+  const act = rawAct && (!acctLower || rawAct.account.toLowerCase() === acctLower) ? rawAct : null;
   const hist = [];
-  const seenIds = new Set(act?.orderId ? [act.orderId.toLowerCase()] : []);
+  const seenKeys = new Set();
+  const keyOf = (item) =>
+    item?.orderId
+      ? `id:${item.orderId.toLowerCase()}`
+      : item?.openIntent
+        ? `tx:${item.openIntent.toLowerCase()}`
+        : item?.localId
+          ? `loc:${item.localId}`
+          : null;
+  const actKey = keyOf(act);
+  if (actKey) seenKeys.add(actKey);
   for (const item of Array.isArray(history) ? history : []) {
     if (hist.length >= 25) break;
     const ser = serializeSingleOrder(item);
     if (!ser) continue;
-    const key = ser.orderId ? ser.orderId.toLowerCase() : null;
-    if (key && seenIds.has(key)) continue;
-    if (key) seenIds.add(key);
+    if (acctLower && ser.account.toLowerCase() !== acctLower) continue;
+    const key = keyOf(ser);
+    if (key && seenKeys.has(key)) continue;
+    if (key) seenKeys.add(key);
     hist.push(ser);
   }
-  return { v: 1, activeOrder: act, history: hist };
+  const cleared = [...new Set(
+    (Array.isArray(clearedIds) ? clearedIds : [])
+      .filter((x) => typeof x === 'string' && x.length > 0 && x.length <= 80)
+      .map((x) => x.toLowerCase()),
+  )].slice(-25);
+  return { v: 1, activeOrder: act, history: hist, ...(cleared.length > 0 ? { cleared } : {}) };
 }
 
 function hydrateSingleOrder(raw, { account, chains, bridges }) {
@@ -2984,6 +3005,7 @@ function hydrateSingleOrder(raw, { account, chains, bridges }) {
   }
 
   return {
+    localId: typeof raw.localId === 'string' && raw.localId.length > 0 && raw.localId.length <= 64 ? raw.localId : null,
     lookupOnly,
     account: raw.account,
     recipient,
@@ -3068,21 +3090,78 @@ function pickRicherOrder(a, b) {
  * [W-1 / Multi-Tab] Merge persisted order payloads from two browser tabs without losing
  * either tab's open orders or history entries.
  */
+function orderPersistenceKey(item) {
+  if (!item || typeof item !== 'object') return null;
+  if (typeof item.orderId === 'string' && isBytes32(item.orderId)) return `id:${item.orderId.toLowerCase()}`;
+  if (typeof item.openIntent === 'string' && isBytes32(item.openIntent)) return `tx:${item.openIntent.toLowerCase()}`;
+  if (typeof item.localId === 'string' && item.localId.length > 0) return `loc:${item.localId.toLowerCase()}`;
+  return null;
+}
+
+function hasLiveSubmissionRisk(item) {
+  if (!item || typeof item !== 'object') return false;
+  // [W10-1] Only orders where openIntent was (or may have been) submitted have live escrow risk;
+  // an approval-only pre-open step (action === 'approve' / 'approve_reset' with no openIntent/orderId)
+  // MUST NOT be resurrected as a zombie when cleared!
+  const isApproveOnly =
+    (item.action === 'approve' || item.action === 'approve_reset') &&
+    !item.opened &&
+    !isBytes32(item.orderId) &&
+    !isBytes32(item.openIntent);
+  if (isApproveOnly) return false;
+  return Boolean(
+    (typeof item.orderId === 'string' && isBytes32(item.orderId)) ||
+      item.opened ||
+      (typeof item.openIntent === 'string' && isBytes32(item.openIntent)) ||
+      (typeof item.pendingHash === 'string' && isBytes32(item.pendingHash)) ||
+      item.missingTx,
+  );
+}
+
+/**
+ * [W-1 / W10-1 / W10-2 / Multi-Tab] Merge persisted order payloads from two browser tabs without losing
+ * either tab's live orders or history entries, while respecting deliberate clears (`cleared` tombstones),
+ * never resurrecting abandoned pre-open approval drafts, and never letting a foreign-account lookup overwrite
+ * the user's own pending order!
+ */
 export function mergePersistedOrders(existingPayload, incomingPayload) {
   const ex = existingPayload && typeof existingPayload === 'object' ? existingPayload : null;
   const inc = incomingPayload && typeof incomingPayload === 'object' ? incomingPayload : { v: 1, activeOrder: null, history: [] };
-  if (!ex) return { v: 1, activeOrder: inc.activeOrder || null, history: Array.isArray(inc.history) ? inc.history.slice(0, 25) : [] };
+  const clearedSet = new Set(
+    [
+      ...(Array.isArray(ex?.cleared) ? ex.cleared : []),
+      ...(Array.isArray(inc?.cleared) ? inc.cleared : []),
+    ]
+      .filter((x) => typeof x === 'string' && x.length > 0)
+      .map((x) => x.toLowerCase()),
+  );
+  const isCleared = (item) => {
+    if (!item || typeof item !== 'object') return false;
+    const loc = typeof item.localId === 'string' ? item.localId.toLowerCase() : null;
+    const oid = typeof item.orderId === 'string' && isBytes32(item.orderId) ? item.orderId.toLowerCase() : null;
+    return Boolean((loc && clearedSet.has(loc)) || (oid && clearedSet.has(oid)));
+  };
 
-  const byId = new Map();
+  if (!ex) {
+    const cleared = [...clearedSet].slice(-25);
+    return {
+      v: 1,
+      activeOrder: inc.activeOrder || null,
+      history: Array.isArray(inc.history) ? inc.history.slice(0, 25) : [],
+      ...(cleared.length > 0 ? { cleared } : {}),
+    };
+  }
+
+  const byKey = new Map();
   const anonHistory = [];
   const addHist = (item) => {
     if (!item || typeof item !== 'object') return;
-    const key = typeof item.orderId === 'string' && isBytes32(item.orderId) ? item.orderId.toLowerCase() : null;
+    const key = orderPersistenceKey(item);
     if (!key) {
       anonHistory.push(item);
       return;
     }
-    byId.set(key, pickRicherOrder(byId.get(key), item));
+    byKey.set(key, pickRicherOrder(byKey.get(key), item));
   };
 
   for (const h of Array.isArray(ex.history) ? ex.history : []) addHist(h);
@@ -3092,40 +3171,48 @@ export function mergePersistedOrders(existingPayload, incomingPayload) {
   const exActive = ex.activeOrder || null;
 
   if (activeOrder && exActive) {
-    const aKey = activeOrder.orderId && isBytes32(activeOrder.orderId) ? activeOrder.orderId.toLowerCase() : null;
-    const eKey = exActive.orderId && isBytes32(exActive.orderId) ? exActive.orderId.toLowerCase() : null;
-    if (aKey && eKey && aKey === eKey) {
+    const sameAccount =
+      !isNonZeroAddress(exActive.account) ||
+      !isNonZeroAddress(activeOrder.account) ||
+      exActive.account.toLowerCase() === activeOrder.account.toLowerCase();
+    const aKey = orderPersistenceKey(activeOrder);
+    const eKey = orderPersistenceKey(exActive);
+    if (!sameAccount && activeOrder.lookupOnly) {
+      activeOrder = exActive;
+    } else if (aKey && eKey && aKey === eKey) {
       activeOrder = pickRicherOrder(exActive, activeOrder);
-    } else if (eKey && !byId.has(eKey)) {
-      // Another tab had a distinct active order: preserve it in history instead of silently dropping it!
-      addHist(exActive);
+    } else if (activeOrder.lookupOnly && !exActive.terminal && hasLiveSubmissionRisk(exActive)) {
+      if (sameAccount && aKey && !byKey.has(aKey)) addHist(activeOrder);
+      activeOrder = exActive;
+    } else if (!isCleared(exActive) && hasLiveSubmissionRisk(exActive)) {
+      if (!eKey || !byKey.has(eKey)) addHist(exActive);
     }
   } else if (!activeOrder && exActive) {
-    const eKey = exActive.orderId && isBytes32(exActive.orderId) ? exActive.orderId.toLowerCase() : null;
-    const alreadyTerminalInIncoming = eKey && byId.get(eKey)?.terminal;
-    if (!alreadyTerminalInIncoming && !exActive.terminal) {
-      // Preserve the other tab's still-open order so closing/finishing in Tab B never wipes Tab A's live order
+    const eKey = orderPersistenceKey(exActive);
+    const alreadyTerminalInIncoming = eKey && byKey.get(eKey)?.terminal;
+    if (!alreadyTerminalInIncoming && !exActive.terminal && !isCleared(exActive) && hasLiveSubmissionRisk(exActive)) {
       activeOrder = exActive;
-    } else if (eKey) {
+    } else if (eKey && (exActive.terminal || alreadyTerminalInIncoming)) {
       addHist(exActive);
     }
   }
 
-  const activeKey = activeOrder?.orderId && isBytes32(activeOrder.orderId) ? activeOrder.orderId.toLowerCase() : null;
-  if (activeKey && byId.has(activeKey)) {
-    const merged = pickRicherOrder(byId.get(activeKey), activeOrder);
+  const activeKey = orderPersistenceKey(activeOrder);
+  if (activeKey && byKey.has(activeKey)) {
+    const merged = pickRicherOrder(byKey.get(activeKey), activeOrder);
     if (merged.terminal && !inc.activeOrder) {
-      byId.set(activeKey, merged);
+      byKey.set(activeKey, merged);
       activeOrder = null;
     } else {
       activeOrder = merged;
-      byId.delete(activeKey);
+      byKey.delete(activeKey);
     }
   }
 
-  const mergedHistory = [...byId.values(), ...anonHistory]
+  const mergedHistory = [...byKey.values(), ...anonHistory]
     .sort((x, y) => Number(y.ended || y.started || 0) - Number(x.ended || x.started || 0))
     .slice(0, 25);
+  const cleared = [...clearedSet].slice(-25);
 
-  return { v: 1, activeOrder, history: mergedHistory };
+  return { v: 1, activeOrder, history: mergedHistory, ...(cleared.length > 0 ? { cleared } : {}) };
 }

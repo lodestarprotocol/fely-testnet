@@ -151,7 +151,7 @@ export function formatLiveQuoteError(reason, { isPreview = false } = {}) {
   const r = String(reason);
   if (r === 'below_min_amount') return 'The minimum transfer is $5.';
   if (r === 'above_max_amount' || r === 'above_bridge_max_order') {
-    return isPreview ? 'The maximum transfer is $2,500.' : 'Exceeds the current per-transfer cap ($2,500 in Phase 0).';
+    return isPreview ? 'The maximum transfer is $2,500.' : 'Exceeds the current per-transfer cap.';
   }
   if (r === 'insufficient_dest_liquidity' || r === 'insufficient_liquidity') {
     return 'Solver liquidity on the destination chain is temporarily low. Try a smaller amount.';
@@ -162,6 +162,9 @@ export function formatLiveQuoteError(reason, { isPreview = false } = {}) {
   if (r === 'solver_halted') return 'Fast fills are temporarily paused for safety checks. Please try again shortly.';
   if (r === 'solver_busy_retry') return 'Solver is busy right now. Please refresh in a moment.';
   if (r === 'depeg_guard_triggered') return 'Stablecoin peg spread is temporarily outside safety limits.';
+  if (r === 'origin_token_not_enabled') {
+    return 'This token is not enabled on the origin bridge yet.';
+  }
   if (r === 'unsupported_origin_token' || r === 'unsupported_dest_token') {
     return 'This asset is not enabled on the live corridor yet.';
   }

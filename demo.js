@@ -260,12 +260,17 @@ function orderStorageKey(account = get().account) {
   return `fely:orders:v1:${testnetMode ? 'testnet' : 'mainnet'}:${account.toLowerCase()}`;
 }
 
-function persistOrders() {
-  const key = orderStorageKey();
+function persistOrders(clearedId = null) {
+  const account = get().account;
+  const key = orderStorageKey(account);
   const storage = getOrderStorage();
   if (!key || !storage) return;
   try {
-    const incoming = serializePersistedOrders({ activeOrder: get().activeOrder, history });
+    const active = get().activeOrder;
+    // [W10-2] Never persist a foreign-account lookup order under the connected wallet's storage key!
+    const safeActive = active && (!isNonZeroAddress(active.account) || same(active.account, account)) ? active : null;
+    const clearedIds = clearedId ? [String(clearedId)] : [];
+    const incoming = serializePersistedOrders({ activeOrder: safeActive, history, account, clearedIds });
     let existing = null;
     try {
       const raw = storage.getItem(key);
@@ -296,6 +301,8 @@ function restoreOrders(account, epoch) {
   history = restored.history;
   if (restored.activeOrder) {
     const active = restored.activeOrder;
+    // [W10-5] Never blindly trust persisted delivered/terminal flags without ground-truth on-chain re-verification
+    const needsOnChainRecheck = Boolean(active.orderId && pinned(active.from, active.to) && (!active.terminal || active.snap?.source === 'persisted'));
     const needsRetry = !active.terminal && !active.orderId && !active.missingTx;
     const hydrated = needsRetry
       ? { ...active, retry: true, issue: 'Transfer restored after reload. Refresh status to check its receipt.' }
@@ -308,7 +315,7 @@ function restoreOrders(account, epoch) {
       lastError: null,
     });
     logGuard(`Restored ${hydrated.orderId ? short(hydrated.orderId) : 'pending transfer'} from local storage.`);
-    if (!hydrated.terminal) {
+    if (!hydrated.terminal || needsOnChainRecheck) {
       setScreen('tracker');
       if (hydrated.orderId && pinned(hydrated.from, hydrated.to)) {
         startLiveOrderPolling(get().activeOrder, epoch);
@@ -320,6 +327,7 @@ function restoreOrders(account, epoch) {
 }
 
 function handleLiveNetworkChange(chainId) {
+  const wasExecuting = executing;
   sessionEpoch++;
   const epoch = sessionEpoch;
   stopQuotes();
@@ -335,6 +343,15 @@ function handleLiveNetworkChange(chainId) {
   message = '';
   state.setChainId(chainId);
   closeDialog();
+  // [W10-3] If a wallet send was in progress when the network changed, flag the active transfer for receipt check
+  // so a reload or user action never invites a duplicate deposit!
+  const midOrder = get().activeOrder;
+  if (wasExecuting && midOrder && !midOrder.simulated && !midOrder.terminal && !midOrder.orderId) {
+    updateOrder({
+      retry: true,
+      issue: 'Network changed during wallet request. Check your wallet receipt and refresh status before starting another transfer.',
+    });
+  }
   if (screen === 'review') setScreen(get().activeOrder ? 'tracker' : 'compose');
   else render();
   logGuard('Network changed. Active transfer preserved.', 'guard');
@@ -1562,6 +1579,8 @@ async function walletStep(step, epoch, check, submitted) {
   }
   ensureSession(epoch);
   check(onChainNowSec);
+  const sentAccount = get().account;
+  const sentLocalId = get().activeOrder?.localId || null;
   let hash;
   try {
     hash = await boundProvider.request({ method: 'eth_sendTransaction', params: [sendTx] });
@@ -1569,10 +1588,17 @@ async function walletStep(step, epoch, check, submitted) {
     if (error?.code === 4001) throw error;
     throw new UnknownSubmission(step);
   }
+  // [W10-3] Record any valid returned tx hash BEFORE ensureSession(epoch) so a mid-prompt network switch
+  // NEVER drops an opened intent's transaction hash! (Guard against account change.)
+  if (isBytes32(hash)) {
+    const cur = get().activeOrder;
+    if (cur && same(cur.account, sentAccount) && (!sentLocalId || cur.localId === sentLocalId)) {
+      submitted(hash);
+      logGuard(`Submitted ${step.kind} · ${short(hash)}`);
+    }
+  }
   ensureSession(epoch);
   if (!isBytes32(hash)) throw new UnknownSubmission(step);
-  submitted(hash);
-  logGuard(`Submitted ${step.kind} · ${short(hash)}`);
   const receipt = await waitForReceipt(hash, step.to, epoch);
   ensureSession(epoch);
   if (!receipt) throw new Error('Confirmation is taking longer than expected.');
@@ -1601,7 +1627,7 @@ function startOrder(data) {
   draftEdited = Boolean(data.example && (draftEdited || (!s.activeOrder && (s.typedAmount || s.recipientInputText))));
   state.setTxState({
     txPhase: 'TRACKING', approvalTxHash: null, openTxHash: null, lastError: null,
-    activeOrder: { ...data, started: Date.now(), simulated: isPreview(), account: get().account },
+    activeOrder: { ...data, localId: data.localId || sampleId().slice(0, 18), started: Date.now(), simulated: isPreview(), account: get().account },
   });
   persistOrders();
   setScreen('tracker');
@@ -1708,8 +1734,9 @@ async function runBridgeExecution() {
       : pending ? 'Check the wallet transaction receipt before retrying.'
         : 'Transfer stopped before opening. Check your wallet and review again.';
     review = null;
+    const clearedLocalId = order?.localId || order?.orderId || null;
     state.setTxState({ activeOrder: null, txPhase: 'IDLE', lastError: error.message });
-    persistOrders();
+    persistOrders(clearedLocalId);
     setScreen('compose');
   } finally {
     if (epoch === sessionEpoch) {
@@ -2026,8 +2053,9 @@ async function retryTracking(order) {
       if (get().activeOrder?.terminal) return;
       if (!receipt) throw new Error('Still waiting for confirmation.');
       if (approval || (opening && !receiptSucceeded(receipt))) {
+        const clearedLocalId = order?.localId || order?.orderId || null;
         state.setTxState({ activeOrder: null, txPhase: 'IDLE', openTxHash: null, approvalTxHash: null });
-        persistOrders();
+        persistOrders(clearedLocalId);
         message = receiptSucceeded(receipt) ? 'Approval confirmed. Review a fresh quote before opening.'
           : 'The transaction reverted. Review a new quote to retry.';
         setScreen('compose');
@@ -2396,6 +2424,10 @@ async function lookupOrderById() {
     if (!current.terminal) await retryTracking(current);
     return;
   }
+  // [W10-2] Never overwrite an active non-terminal transfer (including pending openIntent without orderId) with a lookup!
+  if (current && !current.terminal && !current.simulated) {
+    return note('lookupOrderError', 'Finish or track your active transfer first before looking up another intent.');
+  }
   const origRpcUrl = ACTIVE_READ_RPCS[from.chainId];
   if (!origRpcUrl) {
     return note('lookupOrderError', `No pinned RPC available for ${from.name}.`);
@@ -2487,6 +2519,12 @@ async function lookupOrderById() {
         ? `Connect opening wallet ${short(origSnap.origin.sender)} to claim refund.`
         : null,
     };
+    // [W10-2] Archive any completed active order before showing the looked-up receipt, and never overwrite
+    // the connected wallet's storage with a foreign-account lookup.
+    const prevActive = get().activeOrder;
+    if (prevActive && prevActive.terminal && !prevActive.simulated) {
+      history = [prevActive, ...history].slice(0, 25);
+    }
     state.setTxState({
       activeOrder: lookedUp,
       txPhase: lookedUp.terminal ? 'IDLE' : 'TRACKING',
@@ -2494,7 +2532,7 @@ async function lookupOrderById() {
       approvalTxHash: null,
       lastError: null,
     });
-    if (same(origSnap.origin.sender, get().account || '')) persistOrders();
+    persistOrders();
     closeDialog();
     setScreen('tracker');
     logGuard(`Loaded intent ${short(rawId)} on-chain (${fullSnap.phase}).`);
